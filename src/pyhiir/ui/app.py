@@ -27,7 +27,7 @@ try:
     from ..allpass import (LowPass, HighPass, Hilbert, FirstOrderLP, FirstOrderHP,
                            FirstOrderBS, ButterworthFilter, DCBlocker, QuarterBandBS,
                            AllPassFirst, FilterMult, CrossoverPair, AllpassBranches)
-    from ..design  import (halfband, first_order, first_order_bs, butterworth,
+    from ..design  import (halfband, hilbert, first_order, first_order_bs, butterworth,
                            dc_blocker, quarterband_bs, crossover as _crossover_design)
     from ..chain   import DecimatorChain
     from .style    import (STYLE, MPL_RC, apply_dark_palette,
@@ -41,7 +41,7 @@ except ImportError:
     from src.pyhiir.allpass import (LowPass, HighPass, Hilbert, FirstOrderLP, FirstOrderHP,
                                     FirstOrderBS, ButterworthFilter, DCBlocker, QuarterBandBS,
                                     AllPassFirst, FilterMult, CrossoverPair, AllpassBranches)
-    from src.pyhiir.design  import (halfband, first_order, first_order_bs, butterworth,
+    from src.pyhiir.design  import (halfband, hilbert, first_order, first_order_bs, butterworth,
                                     dc_blocker, quarterband_bs,
                                     crossover as _crossover_design)
     from src.pyhiir.chain   import DecimatorChain
@@ -108,7 +108,7 @@ class SingleFilterPanel(QWidget):
         self.sp_fs.setRange(1, 1e9); self.sp_fs.setValue(1500); self.sp_fs.setSuffix(" Hz")
         form.addRow("Fs:", self.sp_fs)
 
-        # f_pass only for LP/HP (not needed for Hilbert or auto BS)
+        # f_pass for LP/HP; relabelled f_low (lower 90° band edge) for Hilbert
         self.sp_fpass = QDoubleSpinBox()
         self.sp_fpass.setRange(0.01, 1e8); self.sp_fpass.setValue(300)
         self.sp_fpass.setSuffix(" Hz")
@@ -162,8 +162,10 @@ class SingleFilterPanel(QWidget):
 
     def _type_changed(self, idx):
         is_hilbert = (idx == 2)
-        self.sp_fpass.setVisible(not is_hilbert)
-        self.lbl_fpass.setVisible(not is_hilbert)
+        # Hilbert: the f_pass field becomes the lower edge of the 90° band.
+        self.lbl_fpass.setText("f_low (90° band):" if is_hilbert else "f_pass:")
+        self.sp_fpass.setToolTip(
+            "90° phase split holds on [f_low, fs/2 − f_low]" if is_hilbert else "")
         self.sp_fstop.setVisible(not is_hilbert)
         self.lbl_fstop.setVisible(not is_hilbert)
         self.bs_note.setVisible(False)  # no BS in this tab anymore
@@ -173,11 +175,14 @@ class SingleFilterPanel(QWidget):
         f_pass = self.sp_fpass.value()
         f_stop = self.sp_fstop.value() or None
         idx    = self.cb_type.currentIndex()
+        fixed  = self.cb_ordermode.currentIndex() == 0
+        size   = (dict(order=self.sp_order.value()) if fixed
+                  else dict(attenuation_db=self.sp_atten.value()))
         try:
-            if self.cb_ordermode.currentIndex() == 0:
-                coefs = halfband(fs, f_pass, order=self.sp_order.value(), f_stop=f_stop)
+            if idx == 2:
+                coefs = hilbert(fs, f_pass, **size)
             else:
-                coefs = halfband(fs, f_pass, attenuation_db=self.sp_atten.value(), f_stop=f_stop)
+                coefs = halfband(fs, f_pass, f_stop=f_stop, **size)
             filt = [LowPass, HighPass, Hilbert][idx](coefs)
             self.designed.emit(filt, fs)
         except Exception as e:

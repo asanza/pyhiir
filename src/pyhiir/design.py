@@ -77,6 +77,41 @@ def halfband(fs, f_pass, order=None, attenuation_db=60.0, f_stop=None):
     return d.compute_coefs(float(attenuation_db), tbw)
 
 
+def hilbert(fs, f_low, order=None, attenuation_db=60.0):
+    """
+    Design polyphase allpass coefficients for a Hilbert (90° phase splitter) pair.
+
+    The 90° phase difference holds on [f_low, fs/2 − f_low]; outside that band
+    the negative-frequency rejection degrades.  This corresponds to a hiir
+    normalised transition bandwidth of tbw = 2·f_low/fs.
+
+    Args:
+        fs:             Sample rate [Hz]
+        f_low:          Lower edge of the 90° band [Hz]  (must be < fs/4).
+                        The upper edge is fs/2 − f_low.
+        order:          Number of allpass sections. None → auto from attenuation_db.
+        attenuation_db: Negative-frequency rejection [dB]  (used when order=None).
+
+    Returns:
+        coefs: np.ndarray, shape (order,)
+
+    Example::
+
+        coefs = hilbert(fs=48000, f_low=20, order=8)
+        h = Hilbert(coefs)
+    """
+    if not (0.0 < f_low < fs / 4.0):
+        raise ValueError(
+            f"f_low={f_low:.2f} Hz must be in (0, fs/4={fs/4:.2f} Hz) "
+            f"for a Hilbert pair (90° band is [f_low, fs/2 − f_low])."
+        )
+    tbw = 2.0 * f_low / fs
+    d = _get_designer()
+    if order is not None:
+        return d.compute_coefs_order_tbw(int(order), tbw)
+    return d.compute_coefs(float(attenuation_db), tbw)
+
+
 def first_order(fs, f_pass, n=1):
     """
     Design first-order allpass coefficients for single-rate LP/HP filters.
