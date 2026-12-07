@@ -51,6 +51,9 @@ skip = "*-musllinux_* *-win32"
 test-requires = ["pytest"]
 test-sources = ["tests"]
 test-command = "pytest tests"
+# PySide6's aarch64 wheels need glibc 2.39, newer than the manylinux test
+# container, so the test environment can't be installed there.
+test-skip = "*-manylinux_aarch64"
 
 [tool.cibuildwheel.macos]
 # Build Intel and Apple Silicon wheels on the arm64 runner (Intel is tested
