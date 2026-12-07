@@ -735,6 +735,142 @@ class QuarterBandBS:
 
 
 # ---------------------------------------------------------------------------
+# Crossover pair  (power-complementary LP/HP at arbitrary frequency)
+# ---------------------------------------------------------------------------
+
+class CrossoverPair:
+    """
+    Power-complementary LP/HP crossover at an arbitrary frequency f_c.
+
+    H_LP(z) = [1 + A(z)] / 2
+    H_HP(z) = [1 − A(z)] / 2
+
+    where A(z) = ∏ (b_i + z⁻¹)/(1 + b_i·z⁻¹)  is a 1st-order allpass chain.
+
+    |H_LP|² + |H_HP|² = 1  everywhere (exact, structural identity).
+    Both outputs are at −3 dB exactly at f_c.
+
+    Use :func:`pyhiir.design.crossover` to compute the coefficients.
+
+    Args:
+        coefs: 1st-order allpass coefficients.
+        f_c:   Crossover frequency [Hz]  (informational; does not affect filter).
+    """
+
+    def __init__(self, coefs, f_c=None):
+        coefs = np.asarray(coefs, dtype=float)
+        self.coefs    = coefs
+        self.f_c      = f_c
+        self._lp      = FirstOrderLP(coefs)
+        self._hp      = FirstOrderHP(coefs)
+        self._sections = _build_first_order_chain(coefs)
+
+    def get_transfer_functions(self):
+        """Return (lp_tf, hp_tf) as Filter objects."""
+        return self._lp.get_transfer_function(), self._hp.get_transfer_function()
+
+    def get_allpass_tf(self):
+        """Return the shared allpass branch A(z)."""
+        return _chain_tf(self._sections)
+
+    def apply_lp(self, x):
+        return self._lp.apply(x)
+
+    def apply_hp(self, x):
+        return self._hp.apply(x)
+
+
+# ---------------------------------------------------------------------------
+# Arbitrary allpass branch pair  (explorer)
+# ---------------------------------------------------------------------------
+
+_COMBINE_MODES = ('sum', 'diff', 'sum_delay', 'diff_delay', 'cascade', 'x_only')
+
+
+class AllpassBranches:
+    """
+    Two arbitrary allpass chains (X and Y) combined by a selectable formula.
+
+    Each branch is a list of ``(order, coef)`` tuples:
+
+        order=1  →  H(z) = (b + z⁻¹) / (1 + b·z⁻¹)
+        order=2  →  H(z) = (c + z⁻²) / (1 + c·z⁻²)
+
+    Combination modes
+    -----------------
+    ``'sum'``        : (Ax + Ay) / 2
+    ``'diff'``       : (Ax − Ay) / 2
+    ``'sum_delay'``  : (Ax + z⁻ᵏ·Ay) / 2
+    ``'diff_delay'`` : (Ax − z⁻ᵏ·Ay) / 2
+    ``'cascade'``    : Ax · Ay   (still allpass; phase/GD view)
+    ``'x_only'``     : Ax        (still allpass; phase/GD view)
+
+    For ``cascade`` and ``x_only`` the result is allpass (|H|=1 everywhere).
+    The phase and group-delay plots are the interesting views in those modes.
+
+    Args:
+        x_sections: list of ``(order: int, coef: float)``
+        y_sections: list of ``(order: int, coef: float)``
+        mode:       one of ``_COMBINE_MODES``
+        k:          integer delay on Branch Y (≥ 0; only used for ``*_delay`` modes)
+    """
+
+    def __init__(self, x_sections, y_sections, mode='sum_delay', k=1):
+        if mode not in _COMBINE_MODES:
+            raise ValueError(f"mode must be one of {_COMBINE_MODES}, got '{mode}'")
+        self.x_sections = list(x_sections)
+        self.y_sections = list(y_sections)
+        self.mode = mode
+        self.k    = int(k)
+
+    # ── internal ──────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _build(sections):
+        """Build combined TF for a list of (order, coef) specs."""
+        parts = []
+        for order, coef in sections:
+            if order == 1:
+                parts.append(AllPassFirst(coef))
+            else:
+                parts.append(AllPass([coef, 0, 1], [1, 0, coef]))
+        if not parts:
+            return Filter([1.0], [1.0])
+        return _chain_tf(parts)
+
+    # ── public ────────────────────────────────────────────────────────────
+
+    def get_allpass_x(self):
+        """Transfer function of Branch X alone."""
+        return self._build(self.x_sections)
+
+    def get_allpass_y(self):
+        """Transfer function of Branch Y alone."""
+        return self._build(self.y_sections)
+
+    def get_transfer_function(self):
+        """Combined transfer function according to the selected mode."""
+        ax = self.get_allpass_x()
+        ay = self.get_allpass_y()
+
+        if self.mode == 'x_only':
+            return ax
+
+        if self.mode == 'cascade':
+            return FilterMult(ax, ay)
+
+        if self.mode in ('sum_delay', 'diff_delay') and self.k > 0:
+            ay = FilterMult(Delay(self.k).get_transfer_function(), ay)
+
+        if self.mode in ('sum', 'sum_delay'):
+            out = FilterAdd(ax, ay)
+        else:
+            out = FilterSub(ax, ay)
+
+        return Filter(out.b, [2.0 * v for v in out.a])
+
+
+# ---------------------------------------------------------------------------
 # ASCII transfer-function renderer
 # ---------------------------------------------------------------------------
 

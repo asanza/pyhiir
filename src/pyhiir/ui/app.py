@@ -26,9 +26,9 @@ from matplotlib.figure import Figure
 try:
     from ..allpass import (LowPass, HighPass, Hilbert, FirstOrderLP, FirstOrderHP,
                            FirstOrderBS, ButterworthFilter, DCBlocker, QuarterBandBS,
-                           AllPassFirst, FilterMult)
+                           AllPassFirst, FilterMult, CrossoverPair, AllpassBranches)
     from ..design  import (halfband, first_order, first_order_bs, butterworth,
-                           dc_blocker, quarterband_bs)
+                           dc_blocker, quarterband_bs, crossover as _crossover_design)
     from ..chain   import DecimatorChain
     from .style    import (STYLE, MPL_RC, apply_dark_palette,
         PANEL, BORDER, ACCENT, GREEN, RED, ORANGE, PURPLE,
@@ -40,9 +40,10 @@ except ImportError:
         sys.path.insert(0, _root)
     from src.pyhiir.allpass import (LowPass, HighPass, Hilbert, FirstOrderLP, FirstOrderHP,
                                     FirstOrderBS, ButterworthFilter, DCBlocker, QuarterBandBS,
-                                    AllPassFirst, FilterMult)
+                                    AllPassFirst, FilterMult, CrossoverPair, AllpassBranches)
     from src.pyhiir.design  import (halfband, first_order, first_order_bs, butterworth,
-                                    dc_blocker, quarterband_bs)
+                                    dc_blocker, quarterband_bs,
+                                    crossover as _crossover_design)
     from src.pyhiir.chain   import DecimatorChain
     from src.pyhiir.ui.style import (STYLE, MPL_RC, apply_dark_palette,
         PANEL, BORDER, ACCENT, GREEN, RED, ORANGE, PURPLE,
@@ -473,6 +474,234 @@ class ChainPanel(QWidget):
 
 
 # ═══════════════════════════════════════════════════════════════════════════
+# Left panel — Crossover  (power-complementary LP/HP at arbitrary fc)
+# ═══════════════════════════════════════════════════════════════════════════
+
+class CrossoverPanel(QWidget):
+    designed = Signal(object, float)   # (CrossoverPair, fs)
+
+    def __init__(self):
+        super().__init__()
+        scroll = QScrollArea(); scroll.setWidgetResizable(True)
+        inner  = QWidget()
+        lay    = QVBoxLayout(inner); lay.setSpacing(10)
+        sl = QVBoxLayout(self); sl.setContentsMargins(0, 0, 0, 0)
+        sl.addWidget(scroll); scroll.setWidget(inner)
+
+        grp = QGroupBox("Crossover Parameters")
+        form = QFormLayout(grp); form.setSpacing(8)
+
+        self.sp_fs = QDoubleSpinBox()
+        self.sp_fs.setRange(1, 1e9); self.sp_fs.setValue(1500); self.sp_fs.setSuffix(" Hz")
+        form.addRow("Fs:", self.sp_fs)
+
+        self.sp_fc = QDoubleSpinBox()
+        self.sp_fc.setRange(0.01, 1e8); self.sp_fc.setValue(375); self.sp_fc.setSuffix(" Hz")
+        form.addRow("f_c  (crossover):", self.sp_fc)
+
+        self.sp_n = QSpinBox()
+        self.sp_n.setRange(1, 32); self.sp_n.setValue(1)
+        form.addRow("Sections N:", self.sp_n)
+
+        note = QLabel(
+            "H_LP = (1 + A) / 2    H_HP = (1 − A) / 2\n"
+            "|H_LP|² + |H_HP|² = 1  (exact, everywhere)\n"
+            "Both at −3 dB exactly at f_c."
+        )
+        note.setStyleSheet("color: gray; font-size: 10px;")
+        note.setWordWrap(True)
+        form.addRow(note)
+        lay.addWidget(grp)
+
+        grp2 = QGroupBox("Display")
+        dl = QVBoxLayout(grp2)
+        self.chk_lp = QCheckBox("Show LP"); self.chk_lp.setChecked(True)
+        self.chk_hp = QCheckBox("Show HP"); self.chk_hp.setChecked(True)
+        self.chk_ap = QCheckBox("Show A(z) allpass branch")
+        self.chk_ps = QCheckBox("Show power sum  |H_LP|² + |H_HP|²")
+        for w in (self.chk_lp, self.chk_hp, self.chk_ap, self.chk_ps):
+            dl.addWidget(w)
+        lay.addWidget(grp2)
+
+        btn = QPushButton("⚡  Design Crossover")
+        btn.clicked.connect(self._design)
+        lay.addWidget(btn)
+        lay.addStretch()
+
+    def _design(self):
+        fs  = self.sp_fs.value()
+        f_c = self.sp_fc.value()
+        n   = self.sp_n.value()
+        try:
+            coefs = _crossover_design(fs, f_c, n=n)
+            pair  = CrossoverPair(coefs, f_c=f_c)
+            self.designed.emit(pair, fs)
+        except Exception as e:
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.critical(self, "Design error", str(e))
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Left panel — Allpass Explorer  (two arbitrary chains + combinator)
+# ═══════════════════════════════════════════════════════════════════════════
+
+_AP_MODES = [
+    ("(Ax + Ay) / 2  — sum",              "sum"),
+    ("(Ax − Ay) / 2  — difference",  "diff"),
+    ("(Ax + z⁻ᵏ\xb7Ay) / 2  — LP-style", "sum_delay"),
+    ("(Ax − z⁻ᵏ\xb7Ay) / 2  — HP-style", "diff_delay"),
+    ("Ax \xb7 Ay  — cascade (allpass)",   "cascade"),
+    ("Ax only  — phase / GD",             "x_only"),
+]
+
+
+class _BranchBox(QGroupBox):
+    """Reusable group box for one allpass branch."""
+
+    def __init__(self, title):
+        super().__init__(title)
+        lay = QVBoxLayout(self)
+
+        form = QFormLayout(); form.setSpacing(6)
+
+        self.cb_order = QComboBox()
+        self.cb_order.addItems([
+            "1st    (b + z⁻\xb9) / (1 + b\xb7z⁻\xb9)",
+            "2nd    (c + z⁻\xb2) / (1 + c\xb7z⁻\xb2)",
+        ])
+        form.addRow("Section:", self.cb_order)
+
+        self.lbl_coef = QLabel("Coef b:")
+        self.sp_coef  = QDoubleSpinBox()
+        self.sp_coef.setRange(-0.9999, 0.9999)
+        self.sp_coef.setValue(0.3)
+        self.sp_coef.setSingleStep(0.05)
+        self.sp_coef.setDecimals(4)
+        form.addRow(self.lbl_coef, self.sp_coef)
+        self.cb_order.currentIndexChanged.connect(
+            lambda i: self.lbl_coef.setText("Coef c:" if i == 1 else "Coef b:")
+        )
+
+        btn_add = QPushButton("+ Add section")
+        btn_add.clicked.connect(self._add)
+        form.addRow(btn_add)
+        lay.addLayout(form)
+
+        self.lst = QListWidget()
+        self.lst.setMaximumHeight(88)
+        lay.addWidget(self.lst)
+
+        btn_row = QWidget()
+        bl = QHBoxLayout(btn_row); bl.setContentsMargins(0, 0, 0, 0)
+        btn_rm = QPushButton("Remove"); btn_rm.setObjectName("danger")
+        btn_rm.clicked.connect(self._remove)
+        btn_cl = QPushButton("Clear all"); btn_cl.setObjectName("danger")
+        btn_cl.clicked.connect(self._clear)
+        bl.addWidget(btn_rm); bl.addWidget(btn_cl)
+        lay.addWidget(btn_row)
+
+        self._sections = []   # list of (order, coef)
+
+    def _add(self):
+        order = self.cb_order.currentIndex() + 1
+        coef  = self.sp_coef.value()
+        self._sections.append((order, coef))
+        tag = "b" if order == 1 else "c"
+        self.lst.addItem(f"{'1st' if order == 1 else '2nd'}  {tag}={coef:+.4f}")
+
+    def _remove(self):
+        row = self.lst.currentRow()
+        if row >= 0:
+            self._sections.pop(row)
+            self.lst.takeItem(row)
+
+    def _clear(self):
+        self._sections.clear()
+        self.lst.clear()
+
+    def sections(self):
+        return list(self._sections)
+
+
+class AllpassExplorerPanel(QWidget):
+    designed = Signal(object, float)   # (AllpassBranches, fs)
+
+    def __init__(self):
+        super().__init__()
+        scroll = QScrollArea(); scroll.setWidgetResizable(True)
+        inner  = QWidget()
+        lay    = QVBoxLayout(inner); lay.setSpacing(6)
+        sl = QVBoxLayout(self); sl.setContentsMargins(0, 0, 0, 0)
+        sl.addWidget(scroll); scroll.setWidget(inner)
+
+        grp_fs = QGroupBox("Sample rate")
+        fl = QFormLayout(grp_fs)
+        self.sp_fs = QDoubleSpinBox()
+        self.sp_fs.setRange(1, 1e9); self.sp_fs.setValue(1500); self.sp_fs.setSuffix(" Hz")
+        fl.addRow("Fs:", self.sp_fs)
+        lay.addWidget(grp_fs)
+
+        self.branch_x = _BranchBox("Branch X  —  Ax(z)")
+        self.branch_y = _BranchBox("Branch Y  —  Ay(z)")
+        lay.addWidget(self.branch_x)
+        lay.addWidget(self.branch_y)
+
+        grp_c = QGroupBox("Combination")
+        cl = QFormLayout(grp_c); cl.setSpacing(8)
+
+        self.cb_mode = QComboBox()
+        for label, _ in _AP_MODES:
+            self.cb_mode.addItem(label)
+        self.cb_mode.setCurrentIndex(2)
+        self.cb_mode.currentIndexChanged.connect(self._mode_changed)
+        cl.addRow("Mode:", self.cb_mode)
+
+        self.lbl_k = QLabel("Delay k:")
+        self.sp_k  = QSpinBox()
+        self.sp_k.setRange(0, 64); self.sp_k.setValue(1)
+        cl.addRow(self.lbl_k, self.sp_k)
+        lay.addWidget(grp_c)
+
+        grp_d = QGroupBox("Display")
+        dl = QVBoxLayout(grp_d)
+        self.chk_ax = QCheckBox("Show Ax branch"); self.chk_ax.setChecked(True)
+        self.chk_ay = QCheckBox("Show Ay branch"); self.chk_ay.setChecked(True)
+        dl.addWidget(self.chk_ax); dl.addWidget(self.chk_ay)
+        lay.addWidget(grp_d)
+
+        btn = QPushButton("⚡  Plot")
+        btn.clicked.connect(self._plot)
+        lay.addWidget(btn)
+        lay.addStretch()
+
+        self._mode_changed(2)
+
+    def _mode_changed(self, idx):
+        mode = _AP_MODES[idx][1]
+        delay_vis = mode in ('sum_delay', 'diff_delay')
+        self.sp_k.setVisible(delay_vis)
+        self.lbl_k.setVisible(delay_vis)
+        y_vis = (mode != 'x_only')
+        self.branch_y.setVisible(y_vis)
+        self.chk_ay.setVisible(y_vis)
+
+    def _plot(self):
+        fs   = self.sp_fs.value()
+        mode = _AP_MODES[self.cb_mode.currentIndex()][1]
+        k    = self.sp_k.value()
+        try:
+            branches = AllpassBranches(
+                self.branch_x.sections(),
+                self.branch_y.sections(),
+                mode=mode, k=k,
+            )
+            self.designed.emit(branches, fs)
+        except Exception as e:
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.critical(self, "Error", str(e))
+
+
+# ═══════════════════════════════════════════════════════════════════════════
 # Right top — Plot panel
 # ═══════════════════════════════════════════════════════════════════════════
 
@@ -594,6 +823,116 @@ class PlotPanel(QWidget):
         for cv in (self.cv_mag, self.cv_ph, self.cv_gd):
             cv.fig.tight_layout(pad=1.8)
             cv.draw()
+
+    def plot_crossover(self, pair, fs, show_lp=True, show_hp=True,
+                       show_allpass=False, show_power_sum=False):
+        """Plot CrossoverPair: LP, HP, optional A(z) branch and power sum."""
+        self.cv_mag.clear(); self.cv_ph.clear(); self.cv_gd.clear()
+        ax_m = self.cv_mag.axs[0]
+        ax_p = self.cv_ph.axs[0]
+        ax_g = self.cv_gd.axs[0]
+
+        lp_tf, hp_tf = pair.get_transfer_functions()
+        ap_tf = pair.get_allpass_tf()
+        fc_str = f"  fc={pair.f_c:.1f} Hz" if pair.f_c else ""
+        title  = f"Crossover{fc_str}  N={len(pair.coefs)}  fs={fs:.0f} Hz"
+
+        specs = []
+        if show_lp:
+            specs.append((lp_tf, "LP", C_BRANCH_X, 2.0, "-"))
+        if show_hp:
+            specs.append((hp_tf, "HP", C_BRANCH_Y, 2.0, "-"))
+        if show_allpass:
+            specs.append((ap_tf, "A(z)", ORANGE, 1.2, "--"))
+
+        for tf, lbl, col, lw, ls in specs:
+            freqs, h = self._freqz(tf.b, tf.a, fs)
+            ax_m.plot(freqs, 20*np.log10(np.abs(h)+1e-12),
+                      color=col, lw=lw, ls=ls, label=lbl)
+            ax_p.plot(freqs, np.degrees(np.unwrap(np.angle(h))),
+                      color=col, lw=lw, ls=ls, label=lbl)
+            _, gd = sp_gd((tf.b, tf.a), w=8192)
+            gd_f  = np.linspace(0, fs/2, 8192)
+            ax_g.plot(gd_f, gd, color=col, lw=lw, ls=ls, label=lbl)
+
+        if show_power_sum and show_lp and show_hp:
+            freqs, h_lp = self._freqz(lp_tf.b, lp_tf.a, fs)
+            _,     h_hp = self._freqz(hp_tf.b, hp_tf.a, fs)
+            ps_db = 10*np.log10(np.abs(h_lp)**2 + np.abs(h_hp)**2 + 1e-30)
+            ax_m.plot(freqs, ps_db, color=GREEN, lw=1.2, ls=':', label="|LP|²+|HP|²")
+
+        if pair.f_c:
+            for ax in (ax_m, ax_p, ax_g):
+                ax.axvline(pair.f_c, color=ACCENT, ls=':', lw=1.0, alpha=0.6,
+                           label=f"fc={pair.f_c:.1f} Hz")
+
+        for ax, ylabel in [
+            (ax_m, "Magnitude [dB]"),
+            (ax_p, "Phase [\xb0]"),
+            (ax_g, "Group delay [samples]"),
+        ]:
+            ax.set_title(title, pad=6)
+            ax.set_xlabel("Frequency [Hz]")
+            ax.set_ylabel(ylabel)
+            if ax.get_legend_handles_labels()[1]:
+                ax.legend(fontsize=9)
+            ax.set_xlim(0, fs/2)
+        ax_m.set_ylim(*self._mag_ylim(ax_m))
+
+        for cv in (self.cv_mag, self.cv_ph, self.cv_gd):
+            cv.fig.tight_layout(pad=1.8); cv.draw()
+
+    def plot_explorer(self, branches, fs, show_x=True, show_y=True):
+        """Plot AllpassBranches: combined + optional branch overlays."""
+        self.cv_mag.clear(); self.cv_ph.clear(); self.cv_gd.clear()
+        ax_m = self.cv_mag.axs[0]
+        ax_p = self.cv_ph.axs[0]
+        ax_g = self.cv_gd.axs[0]
+
+        tf    = branches.get_transfer_function()
+        k_str = f"  k={branches.k}" if branches.mode in ('sum_delay', 'diff_delay') else ""
+        title = f"AP Explorer  [{branches.mode}{k_str}]  fs={fs:.0f} Hz"
+
+        freqs, h = self._freqz(tf.b, tf.a, fs)
+        gd_f     = np.linspace(0, fs/2, 8192)
+        _, gd    = sp_gd((tf.b, tf.a), w=8192)
+
+        ax_m.plot(freqs, 20*np.log10(np.abs(h)+1e-12),
+                  color=C_COMBINED, lw=2.0, label="Combined")
+        ax_p.plot(freqs, np.degrees(np.unwrap(np.angle(h))),
+                  color=C_COMBINED, lw=2.0, label="Combined")
+        ax_g.plot(gd_f, gd, color=C_GD, lw=2.0, label="Combined GD")
+
+        branch_specs = []
+        if show_x and branches.x_sections:
+            branch_specs.append((branches.get_allpass_x(), "Ax", C_BRANCH_X))
+        if show_y and branches.y_sections and branches.mode != 'x_only':
+            branch_specs.append((branches.get_allpass_y(), "Ay", C_BRANCH_Y))
+
+        for btf, lbl, col in branch_specs:
+            freqs_b, h_b = self._freqz(btf.b, btf.a, fs)
+            _, gd_b = sp_gd((btf.b, btf.a), w=8192)
+            ax_m.plot(freqs_b, 20*np.log10(np.abs(h_b)+1e-12),
+                      color=col, lw=1.2, ls='--', label=f"{lbl} |H|")
+            ax_p.plot(freqs_b, np.degrees(np.unwrap(np.angle(h_b))),
+                      color=col, lw=1.2, ls='--', label=f"{lbl} phase")
+            ax_g.plot(gd_f, gd_b, color=col, lw=1.2, ls='--', label=f"{lbl} GD")
+
+        for ax, ylabel in [
+            (ax_m, "Magnitude [dB]"),
+            (ax_p, "Phase [\xb0]"),
+            (ax_g, "Group delay [samples]"),
+        ]:
+            ax.set_title(title, pad=6)
+            ax.set_xlabel("Frequency [Hz]")
+            ax.set_ylabel(ylabel)
+            if ax.get_legend_handles_labels()[1]:
+                ax.legend(fontsize=9)
+            ax.set_xlim(0, fs/2)
+        ax_m.set_ylim(*self._mag_ylim(ax_m))
+
+        for cv in (self.cv_mag, self.cv_ph, self.cv_gd):
+            cv.fig.tight_layout(pad=1.8); cv.draw()
 
     def plot_chain(self, chain):
         """Plot cascade magnitude, phase, and group delay."""
@@ -781,6 +1120,68 @@ class CoefPanel(QWidget):
 
         self.txt.setPlainText("\n".join(lines))
 
+    def show_crossover(self, pair, fs):
+        lp_tf, hp_tf = pair.get_transfer_functions()
+        lines = [
+            f"CrossoverPair   N={len(pair.coefs)}   fs={fs:.1f} Hz",
+            (f"f_c = {pair.f_c:.4f} Hz" if pair.f_c else ""),
+            "",
+            "H_LP(z) = [1 + A(z)] / 2",
+            "H_HP(z) = [1 − A(z)] / 2",
+            "|H_LP|² + |H_HP|² = 1  (exact, everywhere)",
+            "",
+            "Allpass branch  A(z) = ∏ Hᵢ(z):",
+        ]
+        for k, b in enumerate(pair.coefs):
+            bs = f"{b:.8f}"
+            lines.append(
+                f"  H{k}: ({bs} + z⁻¹) / (1 + {bs}·z⁻¹)"
+            )
+        lines += [
+            "",
+            f"coefs = {self._arr(pair.coefs)}",
+            "",
+            "# LP",
+            f"b_LP = {self._arr(lp_tf.b)}",
+            f"a_LP = {self._arr(lp_tf.a)}",
+            "",
+            "# HP",
+            f"b_HP = {self._arr(hp_tf.b)}",
+            f"a_HP = {self._arr(hp_tf.a)}",
+        ]
+        self.txt.setPlainText("\n".join(lines))
+
+    def show_explorer(self, branches, fs):
+        tf    = branches.get_transfer_function()
+        lines = [
+            f"AllpassBranches   mode={branches.mode}   fs={fs:.1f} Hz",
+        ]
+        if branches.mode in ('sum_delay', 'diff_delay'):
+            lines.append(f"delay k = {branches.k}")
+        lines.append("")
+
+        for bname, secs in [("Branch X", branches.x_sections),
+                             ("Branch Y", branches.y_sections)]:
+            lines.append(f"{bname}  ({len(secs)} section(s)):")
+            for i, (order, coef) in enumerate(secs):
+                tag  = "b" if order == 1 else "c"
+                lbl  = "1st" if order == 1 else "2nd"
+                zstr = "z⁻¹" if order == 1 else "z⁻²"
+                lines.append(
+                    f"  [{i}] {lbl}  ({coef:.8f} + {zstr}) / "
+                    f"(1 + {coef:.8f}·{zstr})"
+                )
+            if not secs:
+                lines.append("  (empty — identity)")
+            lines.append("")
+
+        lines += [
+            "# Combined transfer function",
+            f"b = {self._arr(tf.b)}",
+            f"a = {self._arr(tf.a)}",
+        ]
+        self.txt.setPlainText("\n".join(lines))
+
     def show_chain(self, chain):
         sep = "\u2500" * 58
         hdr = (f"DecimatorChain  {chain.fs:.1f} Hz \u2192 {chain.output_fs:.1f} Hz  "
@@ -836,16 +1237,22 @@ class MainWindow(QMainWindow):
         # ── left tab widget (Single / Chain) ──────────────────────────────
         self.left_tabs = QTabWidget()
 
-        self.single_panel = SingleFilterPanel()
-        self.scalar_panel = ScalarFiltersPanel()
-        self.chain_panel  = ChainPanel()
-        self.left_tabs.addTab(self.single_panel, "Half-Band")
+        self.single_panel    = SingleFilterPanel()
+        self.scalar_panel    = ScalarFiltersPanel()
+        self.chain_panel     = ChainPanel()
+        self.crossover_panel = CrossoverPanel()
+        self.explorer_panel  = AllpassExplorerPanel()
+        self.left_tabs.addTab(self.single_panel,    "Half-Band")
         # self.left_tabs.addTab(self.scalar_panel, "1st-Order")  # WIP — hidden
-        self.left_tabs.addTab(self.chain_panel,  "Decimator Chain")
+        self.left_tabs.addTab(self.chain_panel,     "Decimator Chain")
+        self.left_tabs.addTab(self.crossover_panel, "Crossover")
+        self.left_tabs.addTab(self.explorer_panel,  "AP Explorer")
 
         self.single_panel.designed.connect(self._on_single)
         # self.scalar_panel.designed.connect(self._on_scalar)   # WIP — hidden
         self.chain_panel.designed.connect(self._on_chain)
+        self.crossover_panel.designed.connect(self._on_crossover)
+        self.explorer_panel.designed.connect(self._on_explorer)
 
         # ── right area ────────────────────────────────────────────────────
         self.plot_panel = PlotPanel()
@@ -925,6 +1332,36 @@ class MainWindow(QMainWindow):
             f"Chain: {chain.fs:.0f}→{chain.output_fs:.0f} Hz  "
             f"×{2**len(chain.stages)} decimation  "
             f"{len(chain.stages)} stage(s)"
+        )
+
+    def _on_crossover(self, pair, fs):
+        p = self.crossover_panel
+        self.plot_panel.plot_crossover(
+            pair, fs,
+            show_lp=p.chk_lp.isChecked(),
+            show_hp=p.chk_hp.isChecked(),
+            show_allpass=p.chk_ap.isChecked(),
+            show_power_sum=p.chk_ps.isChecked(),
+        )
+        self.coef_panel.show_crossover(pair, fs)
+        self.status.showMessage(
+            f"Crossover  fc={pair.f_c:.1f} Hz  N={len(pair.coefs)}  "
+            f"coefs={list(np.round(pair.coefs, 6))}"
+        )
+
+    def _on_explorer(self, branches, fs):
+        p = self.explorer_panel
+        self.plot_panel.plot_explorer(
+            branches, fs,
+            show_x=p.chk_ax.isChecked(),
+            show_y=p.chk_ay.isChecked(),
+        )
+        self.coef_panel.show_explorer(branches, fs)
+        nx = len(branches.x_sections)
+        ny = len(branches.y_sections)
+        self.status.showMessage(
+            f"AP Explorer  mode={branches.mode}  "
+            f"Bx={nx} section(s)  By={ny} section(s)  fs={fs:.0f} Hz"
         )
 
 
