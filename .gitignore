@@ -2,4 +2,7 @@ build
 __pycache__
 dist
 src/pyhiir.egg-info
+wheelhouse
 *.so
+*.dll
+*.dylib

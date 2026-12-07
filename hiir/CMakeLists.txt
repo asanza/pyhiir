@@ -136,7 +136,10 @@ set(SOURCES
 
 add_library(${TARGET} SHARED ${SOURCES})
 target_include_directories(${TARGET} PRIVATE ${CMAKE_CURRENT_LIST_DIR}/)
-# Move the target to CMAKE_LIBRARY_OUTPUT_DIRECTORY_RELEASE after build
-add_custom_command(TARGET ${TARGET} POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:${TARGET}> ${CMAKE_LIBRARY_OUTPUT_DIRECTORY_RELEASE}/$<TARGET_FILE_NAME:${TARGET}>
+
+# Install the library next to the Python sources (loaded via ctypes).
+# Shared libraries are RUNTIME on Windows and LIBRARY elsewhere.
+install(TARGETS ${TARGET}
+    LIBRARY DESTINATION pyhiir
+    RUNTIME DESTINATION pyhiir
 )
