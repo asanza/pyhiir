@@ -1,6 +1,58 @@
 [build-system]
-requires = [
-    "setuptools>=65",
-    "wheel"
+requires = ["scikit-build-core>=0.11", "setuptools-scm>=8"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "pyhiir"
+dynamic = ["version"]
+description = "Python wrapper for HIIR library"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Diego Asanza", email = "diego.asanza@gmail.com" }]
+requires-python = ">=3.9"
+dependencies = [
+    "numpy >= 1.19.2",
+    "scipy >= 1.6.3",
+    "matplotlib >= 3.5.0",
+    "PySide6 >= 6.0.0",
 ]
-build-backend = "setuptools.build_meta"
+
+[project.urls]
+Homepage = "https://github.com/asanza/pyhiir"
+
+[project.scripts]
+pyalfd = "pyhiir.ui.app:main"
+
+# ── Build backend ───────────────────────────────────────────────────────────
+[tool.scikit-build]
+minimum-version = "build-system.requires"
+metadata.version.provider = "scikit_build_core.metadata.setuptools_scm"
+# The native library is loaded with ctypes, not as a CPython extension, so it
+# does not depend on the Python ABI: build one py3-none-<platform> wheel per
+# platform that works on every Python 3 version.
+wheel.py-api = "py3"
+wheel.packages = ["src/pyhiir"]
+sdist.exclude = [
+    ".github", ".venv", "build", "dist", "travis", ".travis.yml",
+    "src/pyhiir/*.so", "src/pyhiir/*.dll", "src/pyhiir/*.dylib",
+    "src/*.egg-info",
+]
+
+[tool.setuptools_scm]
+
+# ── Wheel builds (cibuildwheel) ─────────────────────────────────────────────
+[tool.cibuildwheel]
+# The wheel is Python-version independent, so build it once per platform.
+build = "cp312-*"
+# PySide6 (a hard dependency) has no musllinux or 32-bit Windows wheels, so
+# pyhiir could never be installed there.
+skip = "*-musllinux_* *-win32"
+test-requires = ["pytest"]
+test-sources = ["tests"]
+test-command = "pytest tests"
+
+[tool.cibuildwheel.macos]
+# Build Intel and Apple Silicon wheels on the arm64 runner (Intel is tested
+# under Rosetta).
+archs = ["x86_64", "arm64"]

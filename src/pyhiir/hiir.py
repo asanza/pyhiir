@@ -3,16 +3,18 @@
 import ctypes as ct
 import numpy as np
 import os
+import sys
 
-if os.name == 'nt':
+if sys.platform == 'win32':
     path = 'hiir.dll'
+elif sys.platform == 'darwin':
+    path = 'libhiir.dylib'
 else:
     path = 'libhiir.so'
 
 class hiir:
     def __init__(self):
-        libname = os.path.dirname(os.path.abspath(__file__)) + os.path.sep
-        libname += path.replace('/', os.path.sep)
+        libname = os.path.join(os.path.dirname(os.path.abspath(__file__)), path)
 
         self.lib = ct.cdll.LoadLibrary(libname)
 
