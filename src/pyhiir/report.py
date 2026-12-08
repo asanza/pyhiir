@@ -450,18 +450,24 @@ def _comparison(ds):
 def _save_figures(ds, folder):
     """Every applicable figure as SVG; returns {key: dict(file, title, caption)}."""
     import matplotlib
+    import matplotlib.style
     from matplotlib.figure import Figure
     from . import dsplots
     out = {}
-    with matplotlib.rc_context({'font.family': 'DejaVu Sans', 'svg.hashsalt': 'pyhiir',
-                                'svg.fonttype': 'path'}):
+    # Matplotlib's default (light) style, whatever the caller set: the GUI
+    # applies a dark theme globally, which must not reach the document.
+    with matplotlib.rc_context():
+        matplotlib.style.use('default')
+        matplotlib.rcParams.update({'font.family': 'DejaVu Sans', 'svg.hashsalt': 'pyhiir',
+                                    'svg.fonttype': 'path'})
         for key, title, _, _ in dsplots.PLOTS:
             fig = Figure(figsize=(6.7, dsplots.height(key, ds)))
             if not dsplots.draw(key, fig, ds):
                 continue
             fig.tight_layout(pad=0.4)
             name = f"fig-{key}.svg"
-            fig.savefig(os.path.join(folder, name), format='svg', metadata={'Date': None})
+            fig.savefig(os.path.join(folder, name), format='svg', metadata={'Date': None},
+                        facecolor='white', edgecolor='white', transparent=False)
             out[key] = dict(file=name, title=title, caption=dsplots.CAPTIONS.get(key, ''))
     return out
 

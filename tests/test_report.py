@@ -122,6 +122,25 @@ class TestReport(unittest.TestCase):
                     q = load_project(path)
                     self.assertEqual(q.to_dict()['hash'], p.to_dict()['hash'])
 
+    def test_figures_ignore_a_dark_theme(self):
+        """The GUI sets a dark matplotlib theme globally; the PDF figures
+        must stay light."""
+        import glob
+        import matplotlib
+        from pyhiir.report import _save_figures
+        dark = '#1e1e1e'
+        ds = build(DESIGNS[1], Impl('Q15', 'D32', 'auto', 'ef'), with_compare=False,
+                   check_c=False)
+        with tempfile.TemporaryDirectory() as d, \
+                matplotlib.rc_context({'axes.facecolor': dark, 'figure.facecolor': dark,
+                                       'savefig.facecolor': dark}):
+            figs = _save_figures(ds, d)
+            self.assertIn('magnitude', figs)
+            for path in glob.glob(os.path.join(d, '*.svg')):
+                with open(path) as fh:
+                    self.assertNotIn(dark, fh.read().lower(), path)
+            self.assertEqual(matplotlib.rcParams['axes.facecolor'], dark)   # restored
+
     def test_pdf_computes_the_datasheet(self):
         with tempfile.TemporaryDirectory() as d:
             p = Project.from_design(DESIGNS[2], Impl('Q15'), target='')
