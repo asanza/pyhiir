@@ -16,6 +16,7 @@ dependencies = [
     "scipy >= 1.6.3",
     "matplotlib >= 3.5.0",
     "PySide6 >= 6.0.0",
+    "typst >= 0.13",
 ]
 
 [project.urls]
