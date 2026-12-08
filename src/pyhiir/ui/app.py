@@ -14,10 +14,10 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QSplitter, QVBoxLayout, QHBoxLayout,
     QFormLayout, QGroupBox, QLabel, QDoubleSpinBox, QSpinBox, QComboBox,
     QPushButton, QTabWidget, QTextEdit, QListWidget, QSizePolicy, QCheckBox,
-    QStatusBar, QScrollArea,
+    QStatusBar, QScrollArea, QFileDialog, QMessageBox,
 )
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QFont, QGuiApplication
 
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
 from matplotlib.figure import Figure
@@ -30,6 +30,8 @@ try:
     from ..design  import (halfband, hilbert, first_order, first_order_bs, butterworth,
                            dc_blocker, quarterband_bs, crossover as _crossover_design)
     from ..chain   import DecimatorChain
+    from ..dcblock import (DCBAllpass, DCBShift, DCBMovingAverage, DCBMultirate,
+                           step_test as _dcb_step_test, lsb as _dcb_lsb)
     from .style    import (STYLE, MPL_RC, apply_dark_palette,
         PANEL, BORDER, ACCENT, GREEN, RED, ORANGE, PURPLE,
         TEXT, MUTED, C_COMBINED, C_BRANCH_X, C_BRANCH_Y, C_PHASE, C_GD)
@@ -45,6 +47,8 @@ except ImportError:
                                     dc_blocker, quarterband_bs,
                                     crossover as _crossover_design)
     from src.pyhiir.chain   import DecimatorChain
+    from src.pyhiir.dcblock import (DCBAllpass, DCBShift, DCBMovingAverage, DCBMultirate,
+                                    step_test as _dcb_step_test, lsb as _dcb_lsb)
     from src.pyhiir.ui.style import (STYLE, MPL_RC, apply_dark_palette,
         PANEL, BORDER, ACCENT, GREEN, RED, ORANGE, PURPLE,
         TEXT, MUTED, C_COMBINED, C_BRANCH_X, C_BRANCH_Y, C_PHASE, C_GD)
@@ -717,6 +721,223 @@ class AllpassExplorerPanel(QWidget):
 
 
 # ═══════════════════════════════════════════════════════════════════════════
+# Left panel — DC Blocker
+# ═══════════════════════════════════════════════════════════════════════════
+
+_DCB_TYPES = [
+    "IIR allpass  (Butterworth HP, odd N)",
+    "Shift-only  (r = 1 − 2⁻ᵏ, no multiplier)",
+    "Moving average  (linear phase)",
+    "Multirate  (decimate · LP · interpolate)",
+]
+_DCB_FORMATS = ["Q15", "Q31", "Q7", "float32", "float64"]
+
+
+class DCBlockerPanel(QWidget):
+    designed = Signal(object)   # dict: design, fmt, ef, res, code, log_x
+
+    def __init__(self):
+        super().__init__()
+        scroll = QScrollArea(); scroll.setWidgetResizable(True)
+        inner  = QWidget()
+        lay    = QVBoxLayout(inner); lay.setSpacing(10)
+        sl = QVBoxLayout(self); sl.setContentsMargins(0, 0, 0, 0)
+        sl.addWidget(scroll); scroll.setWidget(inner)
+        self._code = ""
+
+        grp = QGroupBox("DC Blocker")
+        form = QFormLayout(grp); form.setSpacing(8)
+        self._form = form
+
+        self.cb_type = QComboBox()
+        self.cb_type.addItems(_DCB_TYPES)
+        form.addRow("Structure:", self.cb_type)
+
+        self.sp_fs = QDoubleSpinBox()
+        self.sp_fs.setRange(1, 1e9); self.sp_fs.setValue(1000); self.sp_fs.setSuffix(" Hz")
+        form.addRow("Fs:", self.sp_fs)
+
+        self.sp_fc = QDoubleSpinBox()
+        self.sp_fc.setDecimals(4)
+        self.sp_fc.setRange(0.0001, 1e8); self.sp_fc.setValue(0.5); self.sp_fc.setSuffix(" Hz")
+        self.sp_fc.setToolTip("−3 dB frequency of the blocker")
+        form.addRow("f_c (−3 dB):", self.sp_fc)
+
+        # allpass / multirate LP: odd order
+        self.sp_order = QSpinBox()
+        self.sp_order.setRange(1, 15); self.sp_order.setSingleStep(2); self.sp_order.setValue(1)
+        self.sp_order.setToolTip("Odd Butterworth order N: 6·N dB/octave")
+        form.addRow("Order N (odd):", self.sp_order)
+
+        # shift-only
+        self.sp_k = QSpinBox()
+        self.sp_k.setRange(0, 30); self.sp_k.setValue(0)
+        self.sp_k.setSpecialValueText("auto (from f_c)")
+        form.addRow("Shift k:", self.sp_k)
+
+        # moving average
+        self.sp_M = QSpinBox()
+        self.sp_M.setRange(2, 1 << 20); self.sp_M.setValue(20)
+        self.sp_M.setToolTip("Average length. M = fs / f_grid passes the grid "
+                             "frequency and all harmonics with gain exactly 1.")
+        form.addRow("Length M:", self.sp_M)
+        self.sp_K = QSpinBox()
+        self.sp_K.setRange(1, 4); self.sp_K.setValue(2)
+        self.sp_K.setToolTip("Cascaded averages. K(M−1) must be even.")
+        form.addRow("Cascade K:", self.sp_K)
+
+        # multirate
+        self.sp_stages = QSpinBox()
+        self.sp_stages.setRange(0, DCBMultirate.MAX_STAGES); self.sp_stages.setValue(0)
+        self.sp_stages.setSpecialValueText("auto")
+        self.sp_stages.setToolTip("Number of ↓2 half-band stages S (decimation 2^S)")
+        form.addRow("Stages S:", self.sp_stages)
+        self.sp_rej = QDoubleSpinBox()
+        self.sp_rej.setRange(20, 160); self.sp_rej.setValue(80); self.sp_rej.setSuffix(" dB")
+        self.sp_rej.setToolTip("Half-band attenuation, and alias target for auto S")
+        form.addRow("Alias rejection:", self.sp_rej)
+
+        self.lbl_info = QLabel("")
+        self.lbl_info.setStyleSheet("color: gray; font-size: 10px;")
+        self.lbl_info.setWordWrap(True)
+        form.addRow(self.lbl_info)
+        lay.addWidget(grp)
+
+        grp2 = QGroupBox("Implementation")
+        f2 = QFormLayout(grp2); f2.setSpacing(8)
+        self.cb_fmt = QComboBox()
+        self.cb_fmt.addItems(_DCB_FORMATS)
+        f2.addRow("Format:", self.cb_fmt)
+        self.chk_ef = QCheckBox("Error feedback (keep dropped bits)")
+        self.chk_ef.setChecked(True)
+        f2.addRow(self.chk_ef)
+        note = QLabel("Q7/Q15/Q31: data in/out.  IIR structures compute in Q31 "
+                      "with 64-bit products; coefficients Q31 (1st order) or "
+                      "Q2.30 (2nd order).  Shift and moving average work on the "
+                      "data integers.")
+        note.setStyleSheet("color: gray; font-size: 10px;")
+        note.setWordWrap(True)
+        f2.addRow(note)
+        lay.addWidget(grp2)
+
+        grp3 = QGroupBox("Display")
+        dl = QVBoxLayout(grp3)
+        self.chk_log = QCheckBox("Log frequency axis"); self.chk_log.setChecked(True)
+        dl.addWidget(self.chk_log)
+        lay.addWidget(grp3)
+        lay.addStretch()
+
+        btns = QWidget()
+        bl = QHBoxLayout(btns); bl.setContentsMargins(0, 0, 0, 0)
+        btn = QPushButton("⚡  Design DC Blocker")
+        btn.clicked.connect(self._design)
+        self.btn_save = QPushButton("Save C…")
+        self.btn_save.setEnabled(False)
+        self.btn_save.clicked.connect(self._save)
+        bl.addWidget(btn, stretch=1); bl.addWidget(self.btn_save)
+        sl.addWidget(btns)   # outside the scroll area, always visible
+
+        self.cb_type.currentIndexChanged.connect(self._type_changed)
+        self.cb_fmt.currentIndexChanged.connect(self._update_ef)
+        for w in (self.sp_fs, self.sp_fc, self.sp_k, self.sp_M, self.sp_K):
+            w.valueChanged.connect(self._update_info)
+        self._type_changed(0)
+
+    def _set_row(self, widget, visible):
+        self._form.setRowVisible(widget, visible)
+
+    def _type_changed(self, idx):
+        self._set_row(self.sp_fc, idx in (0, 1, 3))
+        self._set_row(self.sp_order, idx in (0, 3))
+        self._set_row(self.sp_k, idx == 1)
+        self._set_row(self.sp_M, idx == 2)
+        self._set_row(self.sp_K, idx == 2)
+        self._set_row(self.sp_stages, idx == 3)
+        self._set_row(self.sp_rej, idx == 3)
+        if idx == 3 and self.sp_order.value() == 1:
+            self.sp_order.setValue(3)          # N=1 cannot reject aliases well
+        self._update_ef()
+        self._update_info()
+
+    def _update_ef(self, *_):
+        fixed = self.cb_fmt.currentText().startswith("Q")
+        self.chk_ef.setEnabled(fixed and self.cb_type.currentIndex() != 2)
+        self.chk_ef.setToolTip(
+            "" if self.chk_ef.isEnabled() else
+            "Only for fixed-point IIR / shift structures "
+            "(the moving average is exact in fixed point)")
+
+    def _update_info(self, *_):
+        idx, fs = self.cb_type.currentIndex(), self.sp_fs.value()
+        txt = ""
+        if idx == 1:
+            k = self.sp_k.value()
+            if not k:
+                try:
+                    k = DCBShift(fs, f_c=self.sp_fc.value()).k
+                except ValueError:
+                    k = 0
+            if k:
+                txt = (f"k = {k}  →  f_c = {DCBShift.fc_for_k(fs, k):.6g} Hz,  "
+                       f"time constant 2^k = {2**k} samples")
+        elif idx == 2:
+            M, K = self.sp_M.value(), self.sp_K.value()
+            txt = f"fs/M = {fs/M:.6g} Hz  (gain exactly 1 at its multiples)"
+            if (K * (M - 1)) % 2:
+                txt += "\nK(M−1) is odd: use an even K or an odd M"
+            else:
+                D = K * (M - 1) // 2
+                f3 = DCBMovingAverage(fs, M, K).f3db()
+                txt += (f"\n−3 dB ≈ {f3:.4g} Hz,  delay D = {D} samples "
+                        f"= {1e3*D/fs:.4g} ms")
+        elif idx == 0:
+            txt = "N = 1 is the classic blocker (1+r)/2·(1−z⁻¹)/(1−r·z⁻¹)"
+        self.lbl_info.setText(txt)
+        self.lbl_info.setVisible(bool(txt))
+
+    def _make_design(self):
+        idx, fs, fc = self.cb_type.currentIndex(), self.sp_fs.value(), self.sp_fc.value()
+        n = self.sp_order.value()
+        if n % 2 == 0:
+            n += 1
+            self.sp_order.setValue(n)
+        if idx == 0:
+            return DCBAllpass(fs, fc, order=n)
+        if idx == 1:
+            k = self.sp_k.value() or None
+            return DCBShift(fs, f_c=None if k else fc, k=k)
+        if idx == 2:
+            return DCBMovingAverage(fs, self.sp_M.value(), K=self.sp_K.value())
+        return DCBMultirate(fs, fc, lp_order=n, stages=self.sp_stages.value() or None,
+                            rejection_db=self.sp_rej.value())
+
+    def _design(self):
+        fmt = self.cb_fmt.currentText()
+        QGuiApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            d  = self._make_design()
+            ef = self.chk_ef.isChecked() and d.uses_ef(fmt)
+            res  = _dcb_step_test(d, fmt, ef)
+            code = d.c_code(fmt, ef)
+        except Exception as e:
+            QGuiApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "Design error", str(e))
+            return
+        QGuiApplication.restoreOverrideCursor()
+        self._code = code
+        self.btn_save.setEnabled(True)
+        self.designed.emit(dict(design=d, fmt=fmt, ef=ef, res=res, code=code,
+                                log_x=self.chk_log.isChecked()))
+
+    def _save(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Save C header", "dcb.h",
+                                              "C header (*.h);;All files (*)")
+        if path:
+            with open(path, "w") as fh:
+                fh.write(self._code)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
 # Right top — Plot panel
 # ═══════════════════════════════════════════════════════════════════════════
 
@@ -746,6 +967,16 @@ class PlotPanel(QWidget):
         w3 = QWidget(); v3 = QVBoxLayout(w3); v3.addWidget(self.tb_gd); v3.addWidget(self.cv_gd)
         self.tabs.addTab(w3, "Group Delay")
 
+        # Step response tab (DC blocker only)
+        self.cv_step = Canvas(nrows=2, figsize=(8, 5))
+        self.tb_step = NavigationToolbar2QT(self.cv_step, self)
+        w4 = QWidget(); v4 = QVBoxLayout(w4); v4.addWidget(self.tb_step); v4.addWidget(self.cv_step)
+        self._step_idx = self.tabs.addTab(w4, "Step Response")
+        self.tabs.setTabVisible(self._step_idx, False)
+
+    def _show_step(self, visible):
+        self.tabs.setTabVisible(self._step_idx, visible)
+
     def _freqz(self, b, a, fs, n=8192):
         w, h = freqz(b, a, worN=n)
         return w * fs / (2 * np.pi), h
@@ -767,6 +998,7 @@ class PlotPanel(QWidget):
 
     def plot_single(self, filt, fs, show_branches=True):
         """Plot LowPass, HighPass, or Hilbert."""
+        self._show_step(False)
         self.cv_mag.clear(); self.cv_ph.clear(); self.cv_gd.clear()
         ax_m = self.cv_mag.axs[0]
         ax_p = self.cv_ph.axs[0]
@@ -842,6 +1074,7 @@ class PlotPanel(QWidget):
     def plot_crossover(self, pair, fs, show_lp=True, show_hp=True,
                        show_allpass=False, show_power_sum=False):
         """Plot CrossoverPair: LP, HP, optional A(z) branch and power sum."""
+        self._show_step(False)
         self.cv_mag.clear(); self.cv_ph.clear(); self.cv_gd.clear()
         ax_m = self.cv_mag.axs[0]
         ax_p = self.cv_ph.axs[0]
@@ -901,6 +1134,7 @@ class PlotPanel(QWidget):
 
     def plot_explorer(self, branches, fs, show_x=True, show_y=True):
         """Plot AllpassBranches: combined + optional branch overlays."""
+        self._show_step(False)
         self.cv_mag.clear(); self.cv_ph.clear(); self.cv_gd.clear()
         ax_m = self.cv_mag.axs[0]
         ax_p = self.cv_ph.axs[0]
@@ -953,6 +1187,7 @@ class PlotPanel(QWidget):
 
     def plot_chain(self, chain):
         """Plot cascade magnitude, phase, and group delay."""
+        self._show_step(False)
         self.cv_mag.clear(); self.cv_ph.clear(); self.cv_gd.clear()
         ax_m = self.cv_mag.axs[0]
         ax_p = self.cv_ph.axs[0]
@@ -1022,6 +1257,86 @@ class PlotPanel(QWidget):
         ax_g.legend(fontsize=9)
 
         for cv in (self.cv_mag, self.cv_ph, self.cv_gd):
+            cv.fig.tight_layout(pad=1.8)
+            cv.draw()
+
+    def plot_dcblocker(self, r):
+        """Plot a DC blocker: response (ideal + quantised) and step response."""
+        d, fmt, ef, res, log_x = r['design'], r['fmt'], r['ef'], r['res'], r['log_x']
+        fs, D = d.fs, d.latency
+        self._show_step(True)
+        self.cv_mag.clear(); self.cv_ph.clear(); self.cv_gd.clear()
+        ax_m, ax_p, ax_g = self.cv_mag.axs[0], self.cv_ph.axs[0], self.cv_gd.axs[0]
+
+        f3 = d.f3db() or fs * 1e-3
+        if log_x:
+            f = np.geomspace(max(fs * 1e-7, f3 / 1000), fs / 2, 16384)
+        else:
+            f = np.linspace(fs / 2 / 16384, fs / 2, 16384)
+        w = 2 * np.pi * f / fs
+
+        curves = [('float64', "Ideal", C_COMBINED, 2.0, '-')]
+        if fmt != 'float64' and d.kind in ('allpass', 'multirate'):   # quantised coefs
+            curves.append((fmt, f"{fmt} coefficients", ORANGE, 1.3, '--'))
+        for cfmt, lbl, col, lw, ls in curves:
+            h = d.freq_response(f, cfmt)
+            resid = h * np.exp(1j * w * D)               # remove the D-sample delay
+            ph = np.unwrap(np.angle(resid))
+            gd = D - np.gradient(ph, w)
+            ax_m.plot(f, 20 * np.log10(np.abs(h) + 1e-12), color=col, lw=lw, ls=ls, label=lbl)
+            ax_p.plot(f, np.degrees(ph), color=col, lw=lw, ls=ls, label=lbl)
+            ax_g.plot(f, gd, color=col, lw=lw, ls=ls, label=lbl)
+        for ax in (ax_m, ax_p, ax_g):
+            ax.axvline(f3, color=GREEN, ls=':', lw=1.0, label=f"−3 dB  {f3:.4g} Hz")
+
+        name = {'allpass': f"Allpass Butterworth HP  N={getattr(d, 'order', '')}",
+                'shift': f"Shift-only  k={getattr(d, 'k', '')}",
+                'ma': f"Moving average  M={getattr(d, 'M', '')} K={getattr(d, 'K', '')}",
+                'multirate': f"Multirate  ÷{2 ** getattr(d, 'stages', 0)}  "
+                             f"N={getattr(d, 'lp_order', '')}"}[d.kind]
+        title = f"DC blocker — {name}   fs={fs:g} Hz"
+        ph_lbl = f"Phase, {D}-sample delay removed [°]" if D else "Phase [°]"
+        for ax, ylabel in [(ax_m, "Magnitude [dB]"), (ax_p, ph_lbl),
+                           (ax_g, "Group delay [samples]")]:
+            ax.set_title(title, pad=6)
+            ax.set_xlabel("Frequency [Hz]")
+            ax.set_ylabel(ylabel)
+            if log_x:
+                ax.set_xscale('log')
+            ax.set_xlim(f[0], f[-1])
+            ax.legend(fontsize=9)
+        ax_m.set_ylim(*self._mag_ylim(ax_m))
+
+        # ── step response ─────────────────────────────────────────────
+        self.cv_step.clear()
+        ax_s, ax_e = self.cv_step.axs
+        t = np.arange(res['n']) / fs
+        ax_s.plot(t, res['x'], color=MUTED, lw=1.0, ls='--', label="input step")
+        ax_s.plot(t, res['ref'], color=C_COMBINED, lw=1.8, label="ideal (float64)")
+        if fmt != 'float64':
+            ax_s.plot(t, res['impl'], color=ORANGE, lw=1.0, ls='--',
+                      label=f"{fmt}{' + EF' if ef else ''}")
+        ax_s.set_title(f"{title}   — step of {res['x'][0]:g}", pad=6)
+        ax_s.set_ylabel("Output")
+        ax_s.legend(fontsize=9)
+        err = res['impl'] - res['ref']
+        unit = res['unit']
+        if unit:
+            err = err / _dcb_lsb(fmt)
+        ax_e.plot(t, err, color=RED, lw=1.0)
+        ax_e.axvspan(t[3 * res['n'] // 4], t[-1], color=MUTED, alpha=0.15,
+                     label="measured: last quarter")
+        ax_e.set_title(f"Implementation − ideal:  DC {res['dc_err']:+.4g} {unit}   "
+                       f"RMS {res['rms']:.4g} {unit}"
+                       + ("" if res['settled'] else "   (not settled: raise f_c)"),
+                       pad=6)
+        ax_e.set_ylabel(f"Error [{unit or 'abs'}]")
+        ax_e.set_xlabel("Time [s]")
+        ax_e.legend(fontsize=9)
+        for ax in (ax_s, ax_e):
+            ax.set_xlim(t[0], t[-1])
+
+        for cv in (self.cv_mag, self.cv_ph, self.cv_gd, self.cv_step):
             cv.fig.tight_layout(pad=1.8)
             cv.draw()
 
@@ -1213,6 +1528,28 @@ class CoefPanel(QWidget):
         ]
         self.txt.setPlainText("\n".join(lines))
 
+    def show_dcblocker(self, r):
+        d, fmt, ef, res = r['design'], r['fmt'], r['ef'], r['res']
+        unit = res['unit']
+        lines = d.describe(fmt, ef)
+        f3 = d.f3db(fmt)
+        lines += ["",
+                  f"# {fmt}" + (f"  error feedback {'on' if ef else 'off'}"
+                                if d.uses_ef(fmt) else ""),
+                  f"−3 dB = {f3:.6g} Hz" if f3 else "",
+                  f"peak gain = {d.peak_gain_db(fmt):+.4f} dB",
+                  f"step test ({res['n']} samples, measured on the last quarter):",
+                  f"  residual DC     {res['dc']:+.4g} {unit}",
+                  f"  DC vs ideal     {res['dc_err']:+.4g} {unit}",
+                  f"  error RMS       {res['rms']:.4g} {unit}",
+                  ("" if res['settled'] else "  (not settled: the simulation is capped)"),
+                  "",
+                  "# " + "\u2500" * 55,
+                  "# C code (Save C… in the DC Blocker tab)",
+                  "# " + "\u2500" * 55,
+                  r['code']]
+        self.txt.setPlainText("\n".join(lines))
+
     def show_chain(self, chain):
         sep = "\u2500" * 58
         hdr = (f"DecimatorChain  {chain.fs:.1f} Hz \u2192 {chain.output_fs:.1f} Hz  "
@@ -1273,17 +1610,20 @@ class MainWindow(QMainWindow):
         self.chain_panel     = ChainPanel()
         self.crossover_panel = CrossoverPanel()
         self.explorer_panel  = AllpassExplorerPanel()
+        self.dcb_panel       = DCBlockerPanel()
         self.left_tabs.addTab(self.single_panel,    "Half-Band")
         # self.left_tabs.addTab(self.scalar_panel, "1st-Order")  # WIP — hidden
         self.left_tabs.addTab(self.chain_panel,     "Decimator Chain")
         self.left_tabs.addTab(self.crossover_panel, "Crossover")
         self.left_tabs.addTab(self.explorer_panel,  "AP Explorer")
+        self.left_tabs.addTab(self.dcb_panel,       "DC Blocker")
 
         self.single_panel.designed.connect(self._on_single)
         # self.scalar_panel.designed.connect(self._on_scalar)   # WIP — hidden
         self.chain_panel.designed.connect(self._on_chain)
         self.crossover_panel.designed.connect(self._on_crossover)
         self.explorer_panel.designed.connect(self._on_explorer)
+        self.dcb_panel.designed.connect(self._on_dcblocker)
 
         # ── right area ────────────────────────────────────────────────────
         self.plot_panel = PlotPanel()
@@ -1299,7 +1639,7 @@ class MainWindow(QMainWindow):
 
         # ── left panel: title label + tabs ────────────────────────────────
         left_container = QWidget()
-        left_container.setMinimumWidth(400)   # fits all four tab labels; resizable
+        left_container.setMinimumWidth(480)   # fits all five tab labels; resizable
         lc_lay = QVBoxLayout(left_container)
         lc_lay.setContentsMargins(0, 0, 0, 0)
         lc_lay.setSpacing(2)
@@ -1379,6 +1719,17 @@ class MainWindow(QMainWindow):
             f"Butterworth crossover  fc={pair.f_c:.1f} Hz  N={pair.order}  "
             f"A0: {len(pair.branch0)} section(s)  A1: {len(pair.branch1)} section(s)"
         )
+
+    def _on_dcblocker(self, r):
+        self.plot_panel.plot_dcblocker(r)
+        self.coef_panel.show_dcblocker(r)
+        d, res = r['design'], r['res']
+        unit = res['unit']
+        ef = f"  EF {'on' if r['ef'] else 'off'}" if d.uses_ef(r['fmt']) else ""
+        self.status.showMessage(
+            f"DC blocker ({d.kind})  fs={d.fs:g} Hz  −3 dB={d.f3db() or 0:.4g} Hz  "
+            f"delay D={d.latency}  {r['fmt']}{ef}  "
+            f"residual DC {res['dc_err']:+.3g} {unit}  RMS {res['rms']:.3g} {unit}")
 
     def _on_explorer(self, branches, fs):
         p = self.explorer_panel

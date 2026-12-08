@@ -97,7 +97,69 @@ a cascade, or `Ax` alone, and inspect the magnitude, phase and group delay.
 
 ![Allpass explorer, group delay view](https://raw.githubusercontent.com/asanza/pyhiir/main/doc/ui_explorer.png)
 
+### DC Blocker
+
+Design a DC-removal filter for sensor, biomedical or grid-measurement
+signals, check how it behaves in fixed point, and export it as C code.
+Four structures:
+
+- **IIR allpass (Butterworth HP, odd N)** — `H = (A_p − A_n)/2`, the
+  difference of two allpass branches. N = 1 is the classic blocker
+  `(1+r)/2 · (1 − z⁻¹)/(1 − r·z⁻¹)`, with the −3 dB point exactly at f_c and
+  unity gain at fs/2. Higher N gives 6·N dB/octave.
+- **Shift-only** — `y = x − m`, `m += y·2⁻ᵏ`. No multiplier; the cutoff is
+  set by the shift k.
+- **Moving average (linear phase)** — `y[n] = x[n−D] − MA_M^K(x)[n]`. Exactly
+  linear phase, and exactly unity gain at multiples of fs/M: with
+  M = fs/f_grid the grid frequency and all its harmonics pass unchanged.
+- **Multirate** — the DC is estimated at fs/2ˢ (half-band decimators, a
+  Butterworth low-pass, half-band interpolators) and subtracted from the
+  input delayed by D samples. This makes very low cutoffs cheap and well
+  conditioned. Because the input is delayed, the output moves before the
+  delayed step arrives.
+
+**Implementation** selects the number format: `Q15`, `Q31`, `Q7`
+(`int16_t`/`int32_t`/`int8_t` data), `float32` or `float64`. The IIR
+structures compute internally in Q31 with 64-bit products. Their coefficients
+are Q31 for first-order sections and Q2.30 for second-order sections.
+**Error feedback** keeps the bits that each fixed-point product drops and adds
+them back on the next sample. The rounding error then cannot build up into a
+DC offset or a dead band. The fixed-point moving average is exact (integer
+sums), so it removes a constant input completely without error feedback.
+
+The **Step Response** tab compares the chosen implementation with an ideal
+float64 run. It reports the residual DC offset and the error RMS (in LSB).
+The Coefficients panel shows the quantised coefficients and the generated C
+header, and **Save C…** writes it to a file. The header has no dependencies
+(`dcb_init` / `dcb_process`), and its output matches the Python simulation
+bit for bit.
+
+![Allpass DC blocker, N=3, Q31: the quantised coefficients keep the zero at DC](https://raw.githubusercontent.com/asanza/pyhiir/main/doc/ui_dcblocker.png)
+
+![Shift-only blocker in Q15 without error feedback: stuck in a 255 LSB dead band](https://raw.githubusercontent.com/asanza/pyhiir/main/doc/ui_dcblocker_step.png)
+
 ## Library Usage Examples
+
+### DC Blocker
+
+```python
+import numpy as np
+from pyhiir.dcblock import DCBAllpass, DCBMovingAverage
+
+fs = 1000
+d = DCBAllpass(fs, f_c=0.5, order=3)        # Butterworth HP via two allpass branches
+print(d.f3db())                             # ≈ 0.5
+
+x = 0.3 + 0.2 * np.sin(2 * np.pi * 10 * np.arange(4000) / fs)
+y = d.simulate(x, fmt='Q15', ef=True)       # bit-exact model of the C code
+
+with open('dcb.h', 'w') as fh:
+    fh.write(d.c_code(fmt='Q15', ef=True))
+
+# Grid measurement at fs = 3200 Hz: M = fs / 50 passes 50 Hz and its harmonics
+g = DCBMovingAverage(3200, M=64, K=2)
+print(abs(g.freq_response([50, 100, 150])))  # [1. 1. 1.]
+```
 
 ### Hilbert Transformer
 ```python
