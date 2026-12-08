@@ -4,6 +4,7 @@
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -11,11 +12,12 @@ import numpy as np
 from scipy.signal import butter, sosfreqz
 
 from pyhiir.design import halfband
-from pyhiir.fixedpoint import FORMATS, quantize
+from pyhiir.fixedpoint import quantize
 from pyhiir.lphp import AllpassLPHP
+from pyhiir.ctest import run_host, NP_DTYPE
 
-_NP_DTYPE = {'float64': np.float64, 'float32': np.float32,
-             'Q31': np.int32, 'Q15': np.int16, 'Q7': np.int8}
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _impls import impl_matrix  # noqa: E402
 
 
 class TestDesign(unittest.TestCase):
@@ -82,47 +84,6 @@ class TestFixedPoint(unittest.TestCase):
 @unittest.skipIf(shutil.which('gcc') is None, "gcc not available")
 class TestGeneratedC(unittest.TestCase):
 
-    @classmethod
-    def setUpClass(cls):
-        cls.tmp = tempfile.mkdtemp(prefix='lphp_test_')
-
-    @classmethod
-    def tearDownClass(cls):
-        shutil.rmtree(cls.tmp, ignore_errors=True)
-
-    def _run_c(self, code, fmt, xq, tag):
-        d = os.path.join(self.tmp, tag)
-        os.makedirs(d, exist_ok=True)
-        with open(os.path.join(d, 'lphp.h'), 'w') as fh:
-            fh.write(code)
-        T = {'float64': 'double', 'float32': 'float', 'Q31': 'int32_t',
-             'Q15': 'int16_t', 'Q7': 'int8_t'}[fmt]
-        with open(os.path.join(d, 'main.c'), 'w') as fh:
-            fh.write(
-                '#include <stdio.h>\n#include "lphp.h"\n'
-                'static lphp_state_t s;\n'
-                'int main(void) {\n'
-                f'    {T} x, lp, hp;\n'
-                '    lphp_init(&s);\n'
-                '    while (fread(&x, sizeof x, 1, stdin) == 1) {\n'
-                '        lphp_process(&s, x, &lp, &hp);\n'
-                '        fwrite(&lp, sizeof lp, 1, stdout);\n'
-                '        fwrite(&hp, sizeof hp, 1, stdout);\n'
-                '    }\n'
-                '    return 0;\n'
-                '}\n')
-        exe = os.path.join(d, 'a.out')
-        cc = subprocess.run(
-            ['gcc', '-std=c99', '-O2', '-Wall', '-Wextra', '-Werror',
-             '-ffp-contract=off', '-o', exe, os.path.join(d, 'main.c')],
-            capture_output=True, text=True)
-        self.assertEqual(cc.returncode, 0, cc.stderr)
-        dt = _NP_DTYPE[fmt]
-        out = subprocess.run([exe], input=np.asarray(xq).astype(dt).tobytes(),
-                             capture_output=True, check=True).stdout
-        y = np.frombuffer(out, dtype=dt)
-        return y[0::2], y[1::2]
-
     def test_bit_exact(self):
         rng = np.random.default_rng(3)
         n = 3000
@@ -134,15 +95,18 @@ class TestGeneratedC(unittest.TestCase):
                    AllpassLPHP(1000, 120, 7, 'ellip', 70),
                    AllpassLPHP(1000, 3, 3, 'ellip', 60)]
         for i, d in enumerate(designs):
-            for fmt in FORMATS:
-                for ef in ((False, True) if fmt.startswith('Q') else (True,)):
-                    with self.subTest(i=i, fmt=fmt, ef=ef):
-                        xq = quantize(x, fmt)
-                        lp, hp = d.simulate_raw(xq, fmt, ef)
-                        c_lp, c_hp = self._run_c(d.c_code(fmt, ef), fmt, xq,
-                                                 f'{i}_{fmt}_{int(ef)}')
-                        np.testing.assert_array_equal(c_lp, lp.astype(_NP_DTYPE[fmt]))
-                        np.testing.assert_array_equal(c_hp, hp.astype(_NP_DTYPE[fmt]))
+            for imp in impl_matrix():
+                with self.subTest(i=i, impl=imp.label()):
+                    xq = quantize(x, imp)
+                    lp, hp = d.simulate_raw(xq, imp)
+                    c_lp, c_hp = run_host(d, imp, xq)
+                    np.testing.assert_array_equal(c_lp, lp.astype(NP_DTYPE[imp.data]))
+                    np.testing.assert_array_equal(c_hp, hp.astype(NP_DTYPE[imp.data]))
+                    x0 = quantize([-0.4], imp)[0]
+                    lp, hp = d.simulate_raw(xq[:500], imp, init=x0)
+                    c_lp, c_hp = run_host(d, imp, xq[:500], init=x0)
+                    np.testing.assert_array_equal(c_lp, lp.astype(NP_DTYPE[imp.data]))
+                    np.testing.assert_array_equal(c_hp, hp.astype(NP_DTYPE[imp.data]))
 
 
 if __name__ == '__main__':

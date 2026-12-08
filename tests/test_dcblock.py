@@ -5,6 +5,7 @@ C code that must match the Python model bit for bit."""
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -12,10 +13,12 @@ import numpy as np
 from scipy.signal import butter, sosfreqz
 
 from pyhiir.dcblock import (DCBAllpass, DCBShift, DCBMovingAverage, DCBMultirate,
-                            FORMATS, quantize, step_test)
+                            quantize, step_test)
+from pyhiir.fixedpoint import Impl
+from pyhiir.ctest import run_host, NP_DTYPE
 
-_NP_DTYPE = {'float64': np.float64, 'float32': np.float32,
-             'Q31': np.int32, 'Q15': np.int16, 'Q7': np.int8}
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _impls import impl_matrix  # noqa: E402
 
 
 def _designs():
@@ -105,58 +108,67 @@ class TestFixedPoint(unittest.TestCase):
 class TestGeneratedC(unittest.TestCase):
     """Compile the generated header and compare with simulate_raw()."""
 
-    @classmethod
-    def setUpClass(cls):
-        cls.tmp = tempfile.mkdtemp(prefix='dcb_test_')
-
-    @classmethod
-    def tearDownClass(cls):
-        shutil.rmtree(cls.tmp, ignore_errors=True)
-
-    def _run_c(self, code, fmt, xq, tag):
-        d = os.path.join(self.tmp, tag)
-        os.makedirs(d, exist_ok=True)
-        with open(os.path.join(d, 'dcb.h'), 'w') as fh:
-            fh.write(code)
-        T = {'float64': 'double', 'float32': 'float', 'Q31': 'int32_t',
-             'Q15': 'int16_t', 'Q7': 'int8_t'}[fmt]
-        with open(os.path.join(d, 'main.c'), 'w') as fh:
-            fh.write(
-                '#include <stdio.h>\n#include "dcb.h"\n'
-                'static dcb_state_t s;\n'
-                'int main(void) {\n'
-                f'    {T} x, y;\n'
-                '    dcb_init(&s);\n'
-                '    while (fread(&x, sizeof x, 1, stdin) == 1) {\n'
-                '        y = dcb_process(&s, x);\n'
-                '        fwrite(&y, sizeof y, 1, stdout);\n'
-                '    }\n'
-                '    return 0;\n'
-                '}\n')
-        exe = os.path.join(d, 'a.out')
-        cc = subprocess.run(
-            ['gcc', '-std=c99', '-O2', '-Wall', '-Wextra', '-Werror',
-             '-ffp-contract=off', '-o', exe, os.path.join(d, 'main.c')],
-            capture_output=True, text=True)
-        self.assertEqual(cc.returncode, 0, cc.stderr)
-        dt = _NP_DTYPE[fmt]
-        out = subprocess.run([exe], input=np.asarray(xq).astype(dt).tobytes(),
-                             capture_output=True, check=True).stdout
-        return np.frombuffer(out, dtype=dt)
-
     def test_bit_exact(self):
         x = _test_signal()
         for i, d in enumerate(_designs()):
-            for fmt in FORMATS:
-                efs = (False, True) if d.uses_ef(fmt) else (True,)
-                for ef in efs:
-                    with self.subTest(design=type(d).__name__, i=i, fmt=fmt, ef=ef):
-                        xq = quantize(x, fmt)
-                        py = d.simulate_raw(xq, fmt, ef)
-                        c = self._run_c(d.c_code(fmt, ef), fmt, xq,
-                                        f'{i}_{fmt}_{int(ef)}')
-                        np.testing.assert_array_equal(
-                            c, py.astype(_NP_DTYPE[fmt]))
+            seen = set()
+            for imp in impl_matrix():
+                key = (imp.data, imp.rounding if d.uses_rounding(imp) else '',
+                       (imp.datapath, imp.guard) if d.uses_guard(imp) else '')
+                if key in seen:
+                    continue
+                seen.add(key)
+                with self.subTest(design=type(d).__name__, i=i, impl=imp.label()):
+                    xq = quantize(x, imp)
+                    py = d.simulate_raw(xq, imp)
+                    c, = run_host(d, imp, xq)
+                    np.testing.assert_array_equal(c, py.astype(NP_DTYPE[imp.data]))
+
+    def test_init_steady(self):
+        """init_steady(x0): C matches Python, and a constant x0 gives exactly 0."""
+        x = _test_signal(1500)
+        for i, d in enumerate(_designs()):
+            for imp in (Impl('Q15', 'D32', 2, 'ef'), Impl('Q15', 'D16', 0, 'floor'),
+                        Impl('float32')):
+                with self.subTest(design=type(d).__name__, i=i, impl=imp.label()):
+                    xq = quantize(x, imp)
+                    x0 = quantize([0.3], imp)[0]
+                    py = d.simulate_raw(xq, imp, init=x0)
+                    c, = run_host(d, imp, xq, init=x0)
+                    np.testing.assert_array_equal(c, py.astype(NP_DTYPE[imp.data]))
+                    flat = d.simulate_raw(np.full(200, x0), imp, init=x0)
+                    if imp.fixed:
+                        self.assertTrue(np.all(flat == 0))
+                    else:
+                        self.assertLess(np.max(np.abs(flat)), 1e-5)
+
+    def test_frames_api(self):
+        """Interleaved multi-channel wrapper == per-channel processing."""
+        d = DCBAllpass(1000, 0.5, order=3)
+        imp = Impl('Q15', 'D32x16', 2, 'ef')
+        tmp = tempfile.mkdtemp(prefix='dcb_frames_')
+        try:
+            with open(os.path.join(tmp, 'dcb.h'), 'w') as fh:
+                fh.write(d.c_code(imp))
+            with open(os.path.join(tmp, 'main.c'), 'w') as fh:
+                fh.write('#include <stdio.h>\n#include "dcb.h"\n'
+                         'static dcb_state_t s[3]; static int16_t in[3000], out[3000];\n'
+                         'int main(void) { int c; for (c = 0; c < 3; c++) dcb_init(&s[c]);\n'
+                         ' if (fread(in, 2, 3000, stdin) != 3000) return 1;\n'
+                         ' dcb_process_frames(s, 3, in, out, 1000);\n'
+                         ' fwrite(out, 2, 3000, stdout); return 0; }\n')
+            exe = os.path.join(tmp, 'a.out')
+            subprocess.run(['gcc', '-std=c99', '-O2', '-o', exe, os.path.join(tmp, 'main.c')],
+                           check=True)
+            chans = [quantize(_test_signal(1000, seed=k), imp) for k in range(3)]
+            inter = np.stack(chans, axis=1).reshape(-1).astype(np.int16)
+            out = subprocess.run([exe], input=inter.tobytes(), capture_output=True,
+                                 check=True).stdout
+            y = np.frombuffer(out, np.int16).reshape(1000, 3)
+            for k in range(3):
+                np.testing.assert_array_equal(y[:, k], d.simulate_raw(chans[k], imp))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == '__main__':

@@ -20,8 +20,9 @@ Example::
 
     from pyhiir.lphp import AllpassLPHP
     f = AllpassLPHP(fs=48000, f_c=1000, order=5, kind='ellip', attenuation_db=70)
-    lp, hp = f.simulate(x, fmt='Q31', ef=True)
-    open('lphp.h', 'w').write(f.c_code(fmt='Q31'))
+    impl = Impl('Q15', 'D32', guard='auto', rounding='ef')
+    lp, hp = f.simulate(x, impl)
+    open('lphp.h', 'w').write(f.c_code(impl))
 
     g = AllpassLPHP.from_spec(fs=48000, f_pass=900, f_stop=1100, attenuation_db=70)
 """
@@ -29,11 +30,11 @@ Example::
 import math
 import numpy as np
 
-from .fixedpoint import (
-    FORMATS, _FB, _CTYPE, _check_fmt, lsb, quantize, dequantize, _rounder,
-    _half, _to31, _from31, _branch_resp, _make_secs, _run_chain,
-    _flit, _c_common, _c_sec_call, _c_finish, _c_banner, _sec_text,
+from .fixedpoint import (                                   # noqa: F401
+    FORMATS, Impl, as_impl, _FB, _CTYPE, _check_fmt, is_fixed, lsb, quantize,
+    dequantize, _branch_resp, _sec_text,
 )
+from ._pair import _PairStructure
 
 KINDS = ('butter', 'ellip')
 _KIND_NAME = {'butter': 'Butterworth', 'ellip': 'Elliptic (symmetric)'}
@@ -59,7 +60,7 @@ def _odd_ceil(n):
     return n if n % 2 else n + 1
 
 
-class AllpassLPHP:
+class AllpassLPHP(_PairStructure):
     """
     Power-complementary LP/HP pair at any cutoff, from two allpass branches.
 
@@ -72,6 +73,11 @@ class AllpassLPHP:
                          for Butterworth it only sets where the reported
                          band edges are.
     """
+
+    outputs = ('lp', 'hp')
+    default_prefix = 'lphp'
+    has_coefficients = True
+    kind_title = 'LP/HP pair'
 
     def __init__(self, fs, f_c, order, kind='ellip', attenuation_db=60.0):
         from scipy.signal import buttap, ellipap
@@ -125,6 +131,43 @@ class AllpassLPHP:
         a1 = _branch_resp(b1, [np.pi])[0]
         self.branch0, self.branch1 = b0, b1
         self.hp_sign = 1 if ((a0 - a1) / 2).real > 0 else -1
+        self._brA, self._brB = b0, b1
+        self._names = ('A0', 'A1')
+        self._outs = [('lp', 1, 1), ('hp', self.hp_sign, -self.hp_sign)]
+        self.latency = 0
+
+    @property
+    def title(self):
+        return f"{_KIND_NAME[self.kind]} LP/HP pair"
+
+    def spec(self):
+        return dict(type='AllpassLPHP', fs=self.fs, f_c=self.f_c, order=self.order,
+                    kind=self.kind, attenuation_db=self.attenuation_db)
+
+    def resolve(self, impl='float64', ef=None):
+        """Concrete Impl: legacy (fmt, ef) converted, guard='auto' resolved."""
+        impl = as_impl(impl, ef)
+        if impl.fixed and impl.guard == 'auto':
+            from .analysis import auto_guard
+            impl = auto_guard(self, impl)
+        return impl
+
+    def uses_ef(self, fmt):
+        return is_fixed(fmt)
+
+    uses_rounding = uses_ef
+
+    def uses_guard(self, impl):
+        return is_fixed(impl)
+
+    def analysis_model(self, impl):
+        return self._pair_model(impl)
+
+    def coef_sections(self):
+        return self._pair_coef_sections()
+
+    def c_signature(self):
+        return 2, "@p@_process(&s, x, &lp, &hp);"
 
     @staticmethod
     def _cross(g2, level):
@@ -171,22 +214,24 @@ class AllpassLPHP:
 
     # ── frequency domain ─────────────────────────────────────────────────
 
-    def _branches(self, w, fmt):
-        return _branch_resp(self.branch0, w, fmt), _branch_resp(self.branch1, w, fmt)
-
-    def freq_response(self, f, fmt='float64'):
-        """(H_LP, H_HP) at f [Hz], with the coefficients of ``fmt``."""
-        _check_fmt(fmt)
+    def freq_response(self, f, impl='float64'):
+        """(H_LP, H_HP) at f [Hz], with the coefficients of ``impl`` (an Impl,
+        a format, or a number of coefficient bits)."""
+        if isinstance(impl, str):
+            _check_fmt(impl)
         w = 2 * np.pi * np.asarray(f, dtype=float) / self.fs
-        a0, a1 = self._branches(w, fmt)
-        return (a0 + a1) / 2, self.hp_sign * (a0 - a1) / 2
+        lp, hp = self._pair_resp(w, impl)
+        return lp, hp
 
-    def stopband_db(self, fmt='float64', n=8192):
-        """Worst stopband gain of (LP, HP) in dB with the coefficients of fmt."""
+    def freq_response_outputs(self, f, impl='float64'):
+        return list(self.freq_response(f, impl))
+
+    def stopband_db(self, impl='float64', n=8192):
+        """Worst stopband gain of (LP, HP) in dB with the coefficients of impl."""
         f_lp = np.linspace(self.f_stop, self.fs / 2, n)
         f_hp = np.linspace(0.0, self.f_pass, n)
-        lp = self.freq_response(f_lp, fmt)[0]
-        hp = self.freq_response(f_hp, fmt)[1]
+        lp = self.freq_response(f_lp, impl)[0]
+        hp = self.freq_response(f_hp, impl)[1]
         return (float(20 * np.log10(np.max(np.abs(lp)) + 1e-300)),
                 float(20 * np.log10(np.max(np.abs(hp)) + 1e-300)))
 
@@ -196,47 +241,30 @@ class AllpassLPHP:
 
     # ── time domain ──────────────────────────────────────────────────────
 
-    def simulate(self, x, fmt='float64', ef=True):
-        """(lp, hp) for a float signal x in [−1, 1), modelling the C code."""
-        lp, hp = self.simulate_raw(quantize(x, fmt), fmt, ef)
-        return dequantize(lp, fmt), dequantize(hp, fmt)
+    def simulate(self, x, impl='float64', ef=None, init=None):
+        """(lp, hp) for a float signal x in [−1, 1), modelling the C code.
+        ``init`` (float) starts from the steady state of that input level."""
+        impl = self.resolve(impl, ef)
+        x0 = None if init is None else quantize([init], impl)[0]
+        lp, hp = self.simulate_raw(quantize(x, impl), impl, init=x0)
+        return dequantize(lp, impl), dequantize(hp, impl)
 
-    def simulate_raw(self, xq, fmt='float64', ef=True):
+    def simulate_raw(self, xq, impl='float64', ef=None, init=None, stats=None):
         """Bit-exact (lp, hp) on data words (ints for the Q formats)."""
-        _check_fmt(fmt)
-        A0 = _make_secs(self.branch0, fmt, ef)
-        A1 = _make_secs(self.branch1, fmt, ef)
-        lp, hp = [], []
-        if fmt in _FB:
-            fb = _FB[fmt]
-            for x in np.asarray(xq).tolist():
-                v = _to31(x, fb)
-                a, b = _run_chain(A0, v), _run_chain(A1, v)
-                d = a - b if self.hp_sign > 0 else b - a
-                lp.append(_from31(_half(a + b), fb))
-                hp.append(_from31(_half(d), fb))
-            return np.asarray(lp, np.int64), np.asarray(hp, np.int64)
-        r = _rounder(fmt)
-        for x in np.asarray(xq).tolist():
-            a, b = _run_chain(A0, x), _run_chain(A1, x)
-            d = a - b if self.hp_sign > 0 else b - a
-            lp.append(r(r(a + b) * 0.5))
-            hp.append(r(r(d) * 0.5))
-        dt = np.float32 if fmt == 'float32' else float
-        return np.asarray(lp, dt), np.asarray(hp, dt)
+        impl = self.resolve(impl, ef)
+        lp, hp = self._pair_run(xq, impl, init, stats)
+        return lp, hp
+
+    def simulate_outputs(self, x, impl='float64', init=None):
+        return list(self.simulate(x, impl, init=init))
+
+    def simulate_raw_outputs(self, xq, impl='float64', init=None, stats=None):
+        return list(self.simulate_raw(xq, impl, init=init, stats=stats))
 
     def settle_samples(self):
-        z = []
-        for sec in self.branch0 + self.branch1:
-            if len(sec) == 1:
-                z.append(abs(sec[0]))
-            else:
-                z.append(math.sqrt(abs(sec[1])))
-        rmax = max(z) if z else 0.0
-        tau = 1.0 / max(1e-12, 1.0 - rmax)
-        return int(12 * tau) + 64
+        return self._pair_settle()
 
-    def step_test(self, fmt='float64', ef=True, amplitude=0.5, n=None):
+    def step_test(self, impl='float64', ef=None, amplitude=0.5, n=None):
         """
         Step through the float64 reference and the ``fmt`` implementation.
         Returns x, the LP/HP reference and implementation outputs, and per
@@ -246,14 +274,15 @@ class AllpassLPHP:
         need = self.settle_samples()
         if n is None:
             n = int(min(MAX_SIM, max(2048, need * 4 // 3 + 256)))
+        imp = self.resolve(impl, ef)
         x = np.full(n, float(amplitude))
         ref = self.simulate(x, 'float64')
-        impl = ref if fmt == 'float64' else self.simulate(x, fmt, ef)
+        res = ref if imp.data == 'float64' else self.simulate(x, imp)
         tail = slice(3 * n // 4, n)
-        unit = lsb(fmt) if fmt in _FB else 1.0
+        unit = lsb(imp) if imp.fixed else 1.0
         out = dict(x=x, n=n, settled=need <= 3 * n // 4,
-                   unit=('LSB' if fmt in _FB else ''))
-        for name, r, i in (('lp', ref[0], impl[0]), ('hp', ref[1], impl[1])):
+                   unit=('LSB' if imp.fixed else ''))
+        for name, r, i in (('lp', ref[0], res[0]), ('hp', ref[1], res[1])):
             e = i[tail] - r[tail]
             out[name + '_ref'], out[name + '_impl'] = r, i
             out[name + '_dc_err'] = float(np.mean(e)) / unit
@@ -262,7 +291,8 @@ class AllpassLPHP:
 
     # ── text and C ───────────────────────────────────────────────────────
 
-    def describe(self, fmt='float64', ef=True):
+    def describe(self, impl='float64', ef=None):
+        impl = as_impl(impl, ef)
         lines = [f"{_KIND_NAME[self.kind]} LP/HP pair   N = {self.order}   "
                  f"fs = {self.fs:g} Hz",
                  f"f_c = {self.f_c:g} Hz  (−3 dB, both outputs)",
@@ -279,14 +309,12 @@ class AllpassLPHP:
         for name, secs in (("A0", self.branch0), ("A1", self.branch1)):
             lines.append(f"{name}(z):" + ("  1  (identity)" if not secs else ""))
             for k, sec in enumerate(secs):
-                lines.append("  " + _sec_text(k, sec, fmt))
+                lines.append("  " + _sec_text(k, sec, impl))
         return lines
 
-    def c_code(self, fmt='Q15', ef=True, prefix='lphp'):
+    def c_code(self, impl='Q15', ef=None, prefix='lphp', extra=None):
         """Self-contained C header computing both outputs."""
-        _check_fmt(fmt)
-        T = _CTYPE[fmt]
-        fixed = fmt in _FB
+        impl = self.resolve(impl, ef)
         body = [f"{_KIND_NAME[self.kind]}, order {self.order}, -3 dB at "
                 f"{self.f_c:g} Hz, fs = {self.fs:g} Hz",
                 f"stopband {self.attenuation_db:g} dB on both outputs; "
@@ -294,34 +322,5 @@ class AllpassLPHP:
                 "LP = (A0 + A1)/2,  HP = " + ("(A0 - A1)/2" if self.hp_sign > 0
                                               else "(A1 - A0)/2")
                 + "   (power complementary)"]
-        L = _c_banner("Low-pass / high-pass pair — allpass form", body, fmt, ef,
-                      usage="static @p@_state_t s;  @p@_init(&s);  "
-                            "@p@_process(&s, x, &lp, &hp);",
-                      source="AllpassLPHP.simulate()")
-        L += _c_common(fmt, ef, with_ap=True)
-        L += ["typedef struct {"]
-        for tag, secs in (("a", self.branch0), ("b", self.branch1)):
-            for k, sec in enumerate(secs):
-                L.append(f"    @p@_ap{len(sec)}_t {tag}{k};")
-        if not self.branch0 and not self.branch1:
-            L.append("    int unused;")
-        L += ["} @p@_state_t;", "",
-              "static inline void @p@_init(@p@_state_t *s) { memset(s, 0, sizeof *s); }", "",
-              f"static inline void @p@_process(@p@_state_t *s, {T} xin, {T} *lp, {T} *hp)",
-              "{"]
-        L.append("    int32_t x = @p@_in(xin);" if fixed else f"    {T} x = xin;")
-        R = "int32_t" if fixed else T
-        L.append(f"    {R} a = x, b = x;")
-        for tag, var, secs in (("a", "a", self.branch0), ("b", "b", self.branch1)):
-            for k, sec in enumerate(secs):
-                L.append("    " + _c_sec_call(f"{tag}{k}", sec, var, fmt))
-        d = "a - b" if self.hp_sign > 0 else "b - a"
-        if fixed:
-            d64 = "(int64_t)a - b" if self.hp_sign > 0 else "(int64_t)b - a"
-            L += ["    *lp = @p@_out(@p@_half((int64_t)a + b));",
-                  f"    *hp = @p@_out(@p@_half({d64}));"]
-        else:
-            L += [f"    *lp = (a + b) * {_flit(0.5, fmt)};",
-                  f"    *hp = ({d}) * {_flit(0.5, fmt)};"]
-        L.append("}")
-        return _c_finish(L, prefix)
+        return self._pair_c(impl, prefix, "Low-pass / high-pass pair — allpass form", body,
+                            "AllpassLPHP.simulate()", extra)
