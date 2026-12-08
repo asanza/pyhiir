@@ -329,3 +329,26 @@ green and a commit.
 - M0+: **1-cycle multiplier**.
 - **Multi-channel** API: yes (interleaved frames, one state per channel).
 - Report: **one PDF per filter**.
+
+## Implementation notes (2026-12-08)
+
+All phases are implemented. Deviations from the plan:
+
+- **RL78 MDU.** The plan had a hand-written MDU register macro, opt-in and
+  unverified. `XX_MUL16` is instead the compiler's `__mulsi()` intrinsic: one
+  signed 16×16 MDU product. It is verified bit-exact in the RL78 GDB
+  simulator, and the compiler handles the shared-MDU protection.
+  - The exported header defines it only under
+    `__RL78__ && __clang__`, unless the user has already defined `XX_MUL16`.
+  - On the DC blocker (D16) it takes the cycles from 847 to 709 per sample.
+- **Cycle estimates.**
+  - The executed instruction stream is recorded: QEMU `-d exec` with one
+    instruction per block for ARM, GDB single-stepping on the RL78
+    simulator.
+  - Each instruction is charged from a per-core cycle table.
+  - These are estimates, with no wait states and no bus contention. The
+    report and the README say so, and `xx_bench.c` measures on hardware.
+- **QEMU machines.**
+  - mps2-an386 (M4 / M4F), mps2-an505 (M33), microbit (emulates an M0;
+    ARMv6-M like the M0+).
+  - The self-test vectors run through semihosting.

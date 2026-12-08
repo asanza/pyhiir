@@ -56,7 +56,7 @@ from .fixedpoint import (                                   # noqa: F401
     _check_fmt, is_fixed, lsb, quantize, dequantize, _rounder, _q, _ilit,
     _sat32, _half, _rshr_even, _Conv, _Sat, _coef_frac, _sec_q, _sec_ba,
     _coef_values, _sec_resp, _branch_resp, _make_secs, _run_chain, _sec_radius,
-    _AP1Flt, _AP2Flt,
+    _AP1Flt, _AP2Flt, accept_fmt, accept_fmt_methods,
     _flit, _c_common, _c_sec_call, _c_finish, _c_banner, _c_frames, _sec_text,
 )
 from ._pair import _PairStructure, _RND_STATS
@@ -1272,7 +1272,11 @@ def _c_coef_lit(sec, impl):
 
 MAX_SIM = 1 << 16
 
+for _cls in (DCBAllpass, DCBShift, DCBMovingAverage, DCBMultirate):
+    accept_fmt_methods(_cls)
 
+
+@accept_fmt
 def step_test(design, impl='float64', ef=None, amplitude=0.5, n=None):
     """
     Feed a step of ``amplitude`` through the float64 reference and the

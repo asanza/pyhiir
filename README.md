@@ -8,6 +8,15 @@ HIIR is a DSP (digital signal processing) library in C++ which allows:
  Pyhiir offers wrappers for the hiir methods in python, plus a desktop tool
  (`pyalfd`) for designing and inspecting polyphase allpass filters interactively.
 
+ For the LP / HP pairs and the DC blockers, pyhiir also takes you to
+ embedded C you can trust:
+ - fixed-point code that matches the Python model bit for bit;
+ - a robustness analysis covering overflow headroom, quantisation noise,
+   limit cycles and coefficient word length;
+ - size and cycle estimates for Cortex-M0+, M4, M33, M4F and RL78/G13;
+ - a C package with a self-test;
+ - a PDF report for the design archive.
+
 ## Installation
 
 ```
@@ -115,10 +124,11 @@ one attenuation and both outputs reach it, and the passband ripple follows
 from it. At f_c = fs/4 it is exactly the half-band filter.
 
 Design by **order + f_c** (−3 dB of both outputs), or by **band edges**
-(f_pass, f_stop, attenuation), which picks the lowest odd order. The number
-formats, error feedback, step-response check and **Save C…** work as in the
-DC Blocker tab below. The generated `lphp_process(&s, x, &lp, &hp)` returns
-both outputs.
+(f_pass, f_stop, attenuation), which picks the lowest odd order. The
+implementation choices, the step-response check, the **Robustness** tab and
+the exports work as described under
+[Implementation, robustness and export](#implementation-robustness-and-export).
+The generated `lphp_process(&s, x, &lp, &hp)` returns both outputs.
 
 ![Elliptic LP/HP pair, N=5, 1 kHz at 48 kHz, 70 dB](https://raw.githubusercontent.com/asanza/pyhiir/main/doc/ui_lphp.png)
 
@@ -145,25 +155,105 @@ Four structures:
   conditioned. Because the input is delayed, the output moves before the
   delayed step arrives.
 
-**Implementation** selects the number format: `Q15`, `Q31`, `Q7`
-(`int16_t`/`int32_t`/`int8_t` data), `float32` or `float64`. The IIR
-structures compute internally in Q31 with 64-bit products. Their coefficients
-are Q31 for first-order sections and Q2.30 for second-order sections.
-**Error feedback** keeps the bits that each fixed-point product drops and adds
-them back on the next sample. The rounding error then cannot build up into a
-DC offset or a dead band. The fixed-point moving average is exact (integer
-sums), so it removes a constant input completely without error feedback.
+With fixed-point data, **error feedback** keeps the bits that each product
+drops and adds them back on the next sample. The rounding error then cannot
+build up into a DC offset or a dead band. The second screenshot shows what
+happens without it. The fixed-point moving average is exact (integer sums), so
+it removes a constant input completely without error feedback.
 
 The **Step Response** tab compares the chosen implementation with an ideal
 float64 run. It reports the residual DC offset and the error RMS (in LSB).
 The Coefficients panel shows the quantised coefficients and the generated C
-header, and **Save C…** writes it to a file. The header has no dependencies
-(`dcb_init` / `dcb_process`), and its output matches the Python simulation
-bit for bit.
+header. The header has no dependencies (`dcb_init` / `dcb_process`), and its
+output matches the Python simulation bit for bit.
 
 ![Allpass DC blocker, N=3, Q31: the quantised coefficients keep the zero at DC](https://raw.githubusercontent.com/asanza/pyhiir/main/doc/ui_dcblocker.png)
 
 ![Shift-only blocker in Q15 without error feedback: stuck in a 255 LSB dead band](https://raw.githubusercontent.com/asanza/pyhiir/main/doc/ui_dcblocker_step.png)
+
+### Implementation, robustness and export
+
+The LP / HP and DC Blocker tabs share an **Implementation** group:
+
+| setting | choices |
+|---|---|
+| Target | Cortex-M0+, Cortex-M4, Cortex-M33, Cortex-M4F, RL78/G13, or generic C. It sets a sensible default for the settings below. |
+| Data | `Q15`, `Q31`, `Q7` (`int16_t` / `int32_t` / `int8_t` samples), `float32`, `float64` |
+| Datapath | **D32**: 32-bit state × 32-bit coefficients, 64-bit accumulator (Cortex-M3 and up)<br>**D32x16**: 32-bit state × 16-bit coefficients as three 16×16 products (Cortex-M0+)<br>**D16**: 16-bit state × 16-bit coefficients, 32-bit accumulator (RL78, small MCUs) |
+| Guard bits | bits above full scale inside the filter: *auto* takes what the analysis needs for the input level |
+| Rounding | error feedback, floor, round to nearest, toward zero |
+| Input level, CPU clock | used by the analysis and for the CPU load |
+| init_steady | start settled on the first input (no start-up transient) |
+
+The coefficient formats are chosen per datapath so that the accumulator can
+never overflow. Only section outputs saturate.
+
+**Analyze** runs the checks in the background. The **Robustness** tab lists
+them with a traffic light. Click a check to see its plot and details:
+
+- **Coefficients**: the quantised filter is stable and still meets the spec.
+- **Headroom**: worst-case (L1) gain of every internal node. These gains
+  give the guard bits needed for the input level.
+- **Worst-case input**: the sequence that drives each node to its peak, run
+  bit-exact. It counts internal saturations and output clips.
+- **Noise**: output quantisation noise and DC offset, predicted from the noise
+  transfer functions and measured. The plot shows both spectra and the
+  effective bits.
+- **Limit cycles**: zero input from random states, and constant inputs. It
+  reports dead bands and oscillations.
+- **Coefficient word length**: a sweep showing how many coefficient bits the
+  spec needs, and whether the datapath has them.
+- **Transients**: settling time, and start-up with `init()` vs `init_steady()`.
+- **Float notes**: denormals and precision, for float implementations.
+- **Target**:
+  - compiles the generated code with the target's compiler;
+  - reports code, table and state bytes and the runtime helpers;
+  - runs the self-test vectors on the target's instruction set (QEMU for
+    Cortex-M, the GDB simulator for RL78) to check that the code is
+    bit-exact;
+  - estimates cycles per sample and CPU load from the executed instruction
+    stream. Confirm the cycles on hardware with the generated benchmark.
+
+The target checks need `arm-none-eabi-gcc` and `qemu-system-arm`, or LLVM for
+Renesas RL78. They are found on `PATH`, in `/opt/arm/*/bin` or
+`~/toolchains/*/bin`, or through `PYHIIR_ARM_GCC` / `PYHIIR_RL78_CLANG`.
+Without them the other checks still run.
+
+![LP/HP pair on RL78/G13 with the D16 datapath: the analysis flags the noise and the 16-bit coefficients](https://raw.githubusercontent.com/asanza/pyhiir/main/doc/ui_robustness.png)
+
+**Export C…** writes a package into a folder:
+
+| file | contents |
+|---|---|
+| `xx.h` | the filter, as header-only C99 that works with a 16- or 32-bit `int`. Its header comment holds the spec, the implementation, the analysis summary, the target cost and a design hash. |
+| `xx_test.c` | `int xx_selftest(void)`: step, noise, worst-case and clipping vectors with the bit-exact expected outputs. It returns the number of mismatches. Build it once into the firmware. |
+| `xx_bench.c` | cycles per sample on the target (DWT, SysTick or your own timer) |
+| `README.txt` | integration notes: call order, headroom, one state per channel |
+| `xx.pyhiir.json` | the design, for **File → Load design** |
+
+The header has a few entry points:
+
+- `xx_init()`;
+- `xx_init_steady(&s, x0)`;
+- `xx_process()`;
+- `xx_process_frames()` for interleaved multi-channel data.
+
+**Report PDF…** writes one archive report per filter:
+
+- cover and verdicts;
+- specification and implementation;
+- structure and coefficients;
+- frequency response;
+- every check with its plot;
+- target cost table;
+- C listing;
+- design file.
+
+The design JSON is also embedded in the PDF, so **File → Load design** opens a
+report and reproduces the same C code (same design hash).
+**File → Save design** writes the `.pyhiir.json` on its own.
+
+![PDF report: cover, frequency response, robustness checks and plots](https://raw.githubusercontent.com/asanza/pyhiir/main/doc/ui_report.png)
 
 ## Library Usage Examples
 
@@ -171,13 +261,15 @@ bit for bit.
 
 ```python
 from pyhiir.lphp import AllpassLPHP
+from pyhiir.fixedpoint import Impl
 
 f = AllpassLPHP(fs=48000, f_c=1000, order=5, kind='ellip', attenuation_db=70)
 g = AllpassLPHP.from_spec(fs=48000, f_pass=900, f_stop=1100,
                           attenuation_db=70, kind='ellip')   # lowest odd order
-lp, hp = f.simulate(x, fmt='Q31', ef=True)                   # bit-exact model of the C code
+imp = f.resolve(Impl('Q15', 'D32', guard='auto', rounding='ef'))
+lp, hp = f.simulate(x, imp)                                  # bit-exact model of the C code
 with open('lphp.h', 'w') as fh:
-    fh.write(f.c_code(fmt='Q31'))
+    fh.write(f.c_code(imp))
 ```
 
 ### DC Blocker
@@ -191,14 +283,42 @@ d = DCBAllpass(fs, f_c=0.5, order=3)        # Butterworth HP via two allpass bra
 print(d.f3db())                             # ≈ 0.5
 
 x = 0.3 + 0.2 * np.sin(2 * np.pi * 10 * np.arange(4000) / fs)
-y = d.simulate(x, fmt='Q15', ef=True)       # bit-exact model of the C code
+y = d.simulate(x, 'Q15')                    # bit-exact model of the C code
 
 with open('dcb.h', 'w') as fh:
-    fh.write(d.c_code(fmt='Q15', ef=True))
+    fh.write(d.c_code('Q15'))
 
 # Grid measurement at fs = 3200 Hz: M = fs / 50 passes 50 Hz and its harmonics
 g = DCBMovingAverage(3200, M=64, K=2)
 print(abs(g.freq_response([50, 100, 150])))  # [1. 1. 1.]
+```
+
+A format string such as `'Q15'` means the D32 datapath with error feedback, as
+before. `Impl(...)` chooses everything explicitly.
+
+### Robustness analysis, targets and reports
+
+```python
+from pyhiir.dcblock import DCBAllpass
+from pyhiir.fixedpoint import Impl
+from pyhiir.analysis import analyze
+from pyhiir import targets
+from pyhiir.report import Project, export_package, report_pdf
+
+d = DCBAllpass(1000, f_c=0.5, order=3)
+p = Project.from_design(d, Impl('Q15', 'D32', 'auto', 'ef'),
+                        target='cortex-m0plus', level_db=-6, clock_hz=48e6)
+imp = p.resolved()                          # guard bits for inputs up to -6 dBFS
+
+a = analyze(d, imp, level=p.level)
+print("\n".join(a.summary_lines()))         # OK / WARN / FAIL per check
+
+cost = targets.cost(d, imp, 'cortex-m0plus', clock_hz=48e6)   # needs the toolchain
+print(cost['code_bytes'], cost['state_bytes'], cost['cycles_avg'])
+print(targets.verify(d, imp, 'cortex-m0plus')['ok'])           # bit-exact in QEMU
+
+export_package(p, 'out/', a, cost)          # dcb.h, dcb_test.c, dcb_bench.c, README.txt
+report_pdf(p, 'dcb_report.pdf', a, [cost])
 ```
 
 ### Hilbert Transformer

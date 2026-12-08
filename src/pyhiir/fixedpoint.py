@@ -161,6 +161,36 @@ class Impl:
                       if k in d})
 
 
+_IMPL_METHODS = ('simulate', 'simulate_raw', 'simulate_outputs', 'simulate_raw_outputs',
+                 'step_test', 'c_code', 'freq_response', 'freq_response_outputs', 'f3db',
+                 'peak_gain_db', 'stopband_db', 'describe', 'resolve')
+
+
+def accept_fmt(fn):
+    """Accept the pre-Impl keyword ``fmt=`` for ``impl=`` (deprecated)."""
+    import functools
+    import warnings
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kw):
+        if 'fmt' in kw:
+            warnings.warn("fmt= is deprecated: pass impl= (a format string or an Impl)",
+                          DeprecationWarning, stacklevel=2)
+            kw['impl'] = kw.pop('fmt')
+        return fn(*args, **kw)
+    wrapper._accepts_fmt = True
+    return wrapper
+
+
+def accept_fmt_methods(cls):
+    """Class decorator: accept_fmt on every public method taking an impl."""
+    for name in _IMPL_METHODS:
+        f = getattr(cls, name, None)
+        if callable(f) and not getattr(f, '_accepts_fmt', False):
+            setattr(cls, name, accept_fmt(f))
+    return cls
+
+
 def as_impl(impl='float64', ef=None):
     """Impl from an Impl, a dict, or a legacy format string (+ ``ef``)."""
     if isinstance(impl, Impl):

@@ -32,7 +32,7 @@ import numpy as np
 
 from .fixedpoint import (                                   # noqa: F401
     FORMATS, Impl, as_impl, _FB, _CTYPE, _check_fmt, is_fixed, lsb, quantize,
-    dequantize, _branch_resp, _sec_text,
+    dequantize, _branch_resp, _sec_text, accept_fmt_methods,
 )
 from ._pair import _PairStructure
 
@@ -324,3 +324,6 @@ class AllpassLPHP(_PairStructure):
                 + "   (power complementary)"]
         return self._pair_c(impl, prefix, "Low-pass / high-pass pair — allpass form", body,
                             "AllpassLPHP.simulate()", extra)
+
+
+accept_fmt_methods(AllpassLPHP)

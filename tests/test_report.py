@@ -40,6 +40,20 @@ class TestProject(unittest.TestCase):
                                  level_db=-20).resolved().guard
         self.assertLess(g1, g0)
 
+    def test_legacy_fmt_keyword(self):
+        """fmt= / ef= from before Impl still work (deprecated)."""
+        import numpy as np
+        x = np.linspace(-0.5, 0.5, 300)
+        for des in DESIGNS:
+            with self.subTest(design=type(des).__name__), \
+                    self.assertWarns(DeprecationWarning):
+                old = des.c_code(fmt='Q15', ef=True)
+            self.assertEqual(old, des.c_code('Q15'))
+            with self.assertWarns(DeprecationWarning):
+                a = des.simulate(x, fmt='Q15', ef=False)
+            b = des.simulate(x, Impl('Q15', 'D32', 0, 'floor'))
+            np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
     def test_hash_changes_with_design(self):
         a = design_hash(DCBAllpass(1000, 5, 3), Impl('Q15', 'D32', 2, 'ef'))
         b = design_hash(DCBAllpass(1000, 5.1, 3), Impl('Q15', 'D32', 2, 'ef'))
