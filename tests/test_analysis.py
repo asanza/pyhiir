@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Tests for pyhiir.analysis: node gains, guard bits, worst-case input,
-noise prediction vs measurement, limit cycles."""
+noise prediction vs measurement."""
 
 import shutil
 import unittest
 
 import numpy as np
 
-from pyhiir.analysis import (analyze, node_gains, auto_guard, worst_case_input,
+from pyhiir.analysis import (node_gains, auto_guard, worst_case_input,
                              predict_noise, measure_noise, terms_impulse, impulse_length)
 from pyhiir.dcblock import DCBAllpass, DCBShift, DCBMovingAverage, DCBMultirate
 from pyhiir.fixedpoint import Impl, quantize, dequantize
@@ -105,32 +105,7 @@ class TestNoise(unittest.TestCase):
         self.assertAlmostEqual(m / p, 1.0, delta=0.1)
 
 
-class TestChecks(unittest.TestCase):
-
-    def test_limit_cycles(self):
-        a = analyze(DCBShift(1000, k=8), Impl('Q15', 'D32', 0, 'floor'), checks=('limitcycles',))
-        self.assertEqual(a.checks[0].verdict, 'fail')
-        a = analyze(DCBShift(1000, k=8), Impl('Q15', 'D32', 0, 'ef'), checks=('limitcycles',))
-        self.assertEqual(a.checks[0].verdict, 'ok')
-        a = analyze(AllpassLPHP(48000, 20, 5, 'butter', 70), Impl('Q15', 'D32', 'auto', 'zero'),
-                    checks=('limitcycles',))
-        self.assertEqual(a.checks[0].verdict, 'ok')
-        a = analyze(DCBMovingAverage(1000, 20, 2), Impl('Q15'), checks=('limitcycles',))
-        self.assertEqual(a.checks[0].verdict, 'ok')
-
-    def test_full_analysis_verdicts(self):
-        good = analyze(AllpassLPHP(48000, 1000, 5, 'ellip', 70), Impl('Q15', 'D32', 'auto', 'ef'))
-        self.assertIn(good.verdict, ('ok', 'warn'))
-        self.assertEqual(good.check('headroom').verdict, 'ok')
-        self.assertEqual(good.check('noise').verdict, 'ok')
-        bad = analyze(DCBAllpass(1000, 0.5, 3), Impl('Q31', 'D32', 0, 'floor'))
-        for key in ('headroom', 'worstcase', 'noise', 'limitcycles'):
-            self.assertEqual(bad.check(key).verdict, 'fail', key)
-        short = analyze(DCBAllpass(1000, 0.5, 3), Impl('Q15', 'D32x16', 'auto', 'ef'))
-        self.assertEqual(short.check('wordlength').verdict, 'fail')
-        d = short.to_dict()
-        import json
-        json.dumps(d)                                   # serialisable
+class TestGainsTable(unittest.TestCase):
 
     def test_gains_table(self):
         g = node_gains(AllpassLPHP(48000, 1000, 5, 'ellip', 70), 'float64')

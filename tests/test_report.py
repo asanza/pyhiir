@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import unittest
 
-from pyhiir.analysis import analyze
+from pyhiir.datasheet import build
 from pyhiir.dcblock import DCBAllpass, DCBMovingAverage, DCBMultirate, DCBShift
 from pyhiir.fixedpoint import Impl
 from pyhiir.lphp import AllpassLPHP
@@ -70,8 +70,9 @@ class TestPackage(unittest.TestCase):
                 with self.subTest(design=type(des).__name__, target=target), \
                         tempfile.TemporaryDirectory() as d:
                     p = Project.from_design(des, Impl('Q15', 'D16', 'auto', 'ef'), target=target)
-                    a = analyze(des, p.resolved(), level=p.level, checks=('headroom', 'noise'))
-                    files = export_package(p, d, a)
+                    ds = build(des, p.resolved(), level=p.level, with_compare=False,
+                               check_c=False)
+                    files = export_package(p, d, ds)
                     self.assertEqual(len(files), 5)
                     pre = p.c_prefix()
                     exe = os.path.join(d, 'st')
@@ -86,10 +87,19 @@ class TestPackage(unittest.TestCase):
                     with open(os.path.join(d, f'{pre}.h')) as fh:
                         head = fh.read(4000)
                     self.assertIn(design_hash(des, p.resolved(), pre), head)
-                    self.assertIn('Analysis for inputs up to', head)
+                    self.assertIn('Datasheet for inputs up to', head)
+                    self.assertIn('SNR, full-scale sine', head)
                     self.assertEqual('MUL16(a, b) __mulsi' in head, target == 'rl78-g13')
 
 
+try:
+    import typst                                        # noqa: F401
+    HAVE_TYPST = True
+except ImportError:                                     # pragma: no cover
+    HAVE_TYPST = False
+
+
+@unittest.skipUnless(HAVE_TYPST, "typst not installed")
 class TestReport(unittest.TestCase):
 
     def test_pdf_smoke_and_reload(self):
@@ -98,25 +108,27 @@ class TestReport(unittest.TestCase):
                              (DESIGNS[4], Impl('float32'))):
                 with self.subTest(design=type(des).__name__):
                     p = Project.from_design(des, imp, level_db=-3)
-                    a = analyze(des, p.resolved(), level=p.level)
-                    cost = dict(target='Cortex-M4', available=True, code_bytes=100,
-                                const_bytes=0, state_bytes=40, helper_bytes=0,
-                                cycles_avg=99.0, cycles_max=120, load=0.01, bit_exact=True)
+                    ds = build(des, p.resolved(), level=p.level, check_c=False)
+                    ds.target = dict(target='Cortex-M4', available=True, code_bytes=100,
+                                     const_bytes=0, state_bytes=40, helper_bytes=0,
+                                     cycles_avg=99.0, cycles_max=120, load=0.01,
+                                     bit_exact=True, notes=[])
                     path = os.path.join(d, 'r.pdf')
-                    report_pdf(p, path, a, [cost])
+                    report_pdf(p, path, ds)
                     with open(path, 'rb') as fh:
                         raw = fh.read()
                     self.assertTrue(raw.startswith(b'%PDF'))
-                    self.assertGreater(raw.count(b'/Type /Page\n') + raw.count(b'/Type /Page '),
-                                       5)
+                    self.assertIn(b'pyhiir.json', raw)             # the attached design
                     q = load_project(path)
                     self.assertEqual(q.to_dict()['hash'], p.to_dict()['hash'])
 
-    def test_pdf_without_analysis(self):
+    def test_pdf_computes_the_datasheet(self):
         with tempfile.TemporaryDirectory() as d:
-            p = Project.from_design(DESIGNS[2], Impl('Q15'))
-            report_pdf(p, os.path.join(d, 'r.pdf'))
+            p = Project.from_design(DESIGNS[2], Impl('Q15'), target='')
+            steps = []
+            report_pdf(p, os.path.join(d, 'r.pdf'), progress=lambda f, t: steps.append(f))
             self.assertEqual(load_project(os.path.join(d, 'r.pdf')).spec, p.spec)
+            self.assertEqual(steps, sorted(steps))
 
 
 if __name__ == '__main__':

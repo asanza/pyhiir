@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""GUI smoke test (offscreen): design, analyze in the worker thread, show
-the robustness tab, save and load a design."""
+"""GUI smoke test (offscreen): design, build the datasheet in the worker
+thread, show the datasheet tab, save and load a design."""
 
 import os
 import tempfile
@@ -41,10 +41,18 @@ class TestGui(unittest.TestCase):
         self._wait(lambda: win._worker is not None and win._worker.isFinished()
                    and len(win._cache) == 1)
         self.app.processEvents()
-        rv = win.plot_panel.robust
-        self.assertGreaterEqual(rv.list.count(), 7)
-        for row in range(rv.list.count()):
-            rv.list.setCurrentRow(row)                  # every check draws
+        pp = win.plot_panel
+        rv = pp.sheet
+        self.assertIn('Frequency response', rv.text.toPlainText())
+        self.assertNotIn('Largest pole radius', rv.text.toPlainText())   # own tab
+        for i in (pp._sheet_idx, pp._dsplot_idx, pp._coef_idx):
+            self.assertTrue(pp.tabs.isTabVisible(i))
+        self.assertGreaterEqual(rv.plots.cb_plot.count(), 7)
+        for i in range(rv.plots.cb_plot.count()):
+            rv.plots.cb_plot.setCurrentIndex(i)         # every figure draws
+        coefs = rv.coefs.text.toPlainText()
+        self.assertIn('Largest pole radius', coefs)
+        self.assertIn('Stored word', coefs)
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, 'x.pyhiir.json')
             orig_save, orig_open = QFileDialog.getSaveFileName, QFileDialog.getOpenFileName

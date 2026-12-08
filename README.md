@@ -11,11 +11,11 @@ HIIR is a DSP (digital signal processing) library in C++ which allows:
  For the LP / HP pairs and the DC blockers, pyhiir also takes you to
  embedded C you can trust:
  - fixed-point code that matches the Python model bit for bit;
- - a robustness analysis covering overflow headroom, quantisation noise,
-   limit cycles and coefficient word length;
+ - a datasheet of what the implementation achieves: response, noise, SFDR,
+   idle oscillation, input headroom, settling, coefficients;
  - size and cycle estimates for Cortex-M0+, M4, M33, M4F and RL78/G13;
  - a C package with a self-test;
- - a PDF report for the design archive.
+ - the datasheet as a PDF for the design archive.
 
 ## Installation
 
@@ -180,52 +180,68 @@ The LP / HP and DC Blocker tabs share an **Implementation** group:
 | Target | Cortex-M0+, Cortex-M4, Cortex-M33, Cortex-M4F, RL78/G13, or generic C. It sets a sensible default for the settings below. |
 | Data | `Q15`, `Q31`, `Q7` (`int16_t` / `int32_t` / `int8_t` samples), `float32`, `float64` |
 | Datapath | **D32**: 32-bit state × 32-bit coefficients, 64-bit accumulator (Cortex-M3 and up)<br>**D32x16**: 32-bit state × 16-bit coefficients as three 16×16 products (Cortex-M0+)<br>**D16**: 16-bit state × 16-bit coefficients, 32-bit accumulator (RL78, small MCUs) |
-| Guard bits | bits above full scale inside the filter: *auto* takes what the analysis needs for the input level |
+| Guard bits | bits above full scale inside the filter: *auto* takes what the input level needs |
 | Rounding | error feedback, floor, round to nearest, toward zero |
-| Input level, CPU clock | used by the analysis and for the CPU load |
+| Input level, CPU clock | the largest input (for auto guard bits and the saturation test) and the clock for the CPU load |
 | init_steady | start settled on the first input (no start-up transient) |
 
 The coefficient formats are chosen per datapath so that the accumulator can
 never overflow. Only section outputs saturate.
 
-**Analyze** runs the checks in the background. The **Robustness** tab lists
-them with a traffic light. Click a check to see its plot and details:
+**Datasheet** measures the implementation in the background and shows it
+next to the ideal filter (float64, exact coefficients), in the terms of an
+ADC / DAC filter datasheet. Nothing is judged against a requirement: the
+numbers are there to compare with what the application needs, and every
+parameter has a one-line definition (hover it in the table, or read the
+"How to read" page of the PDF).
 
-- **Coefficients**: the quantised filter is stable and still meets the spec.
-- **Headroom**: worst-case (L1) gain of every internal node. These gains
-  give the guard bits needed for the input level.
-- **Worst-case input**: the sequence that drives each node to its peak, run
-  bit-exact. It counts internal saturations and output clips.
-- **Noise**: output quantisation noise and DC offset, predicted from the noise
-  transfer functions and measured. The plot shows both spectra and the
-  effective bits.
-- **Limit cycles**: zero input from random states, and constant inputs. It
-  reports dead bands and oscillations.
-- **Coefficient word length**: a sweep showing how many coefficient bits the
-  spec needs, and whether the datapath has them.
-- **Transients**: settling time, and start-up with `init()` vs `init_steady()`.
-- **Float notes**: denormals and precision, for float implementations.
-- **Target**:
-  - compiles the generated code with the target's compiler;
-  - reports code, table and state bytes and the runtime helpers;
-  - runs the self-test vectors on the target's instruction set (QEMU for
-    Cortex-M, the GDB simulator for RL78) to check that the code is
-    bit-exact;
-  - estimates cycles per sample and CPU load from the executed instruction
-    stream. Confirm the cycles on hardware with the generated benchmark.
+| section | figures |
+|---|---|
+| Frequency response | passband edge and ripple, −3 dB frequency, flat to ±1 / ±0.1 / ±0.01 dB, stopband edge and attenuation (or the attenuation at fixed points for DC blockers), roll-off, group delay and its variation |
+| Quantisation | passband and stopband noise (dBFS), SNR for a full-scale sine, ENOB, effective stopband attenuation, residual DC, SFDR, THD, SINAD |
+| Idle and constant signals | limit-cycle amplitude and period, what is left after full-scale states, dead band |
+| Input levels | the largest input with no internal saturation, and with no output clipping (sine, any sequence); saturations and clips at the configured level |
+| Time domain | settling to 1 %, 0.1 % and 1 LSB, overshoot, start-up with `init()` and `init_steady()` |
+| Coefficients | word length and Q formats, pole radius, the bits a near-ideal response needs, every coefficient value |
+| Target | code / state bytes, cycles per sample, CPU load, bit-exact on the host and on the target |
+| Implementations compared | the same filter on D16 / D32x16 / D32 / float32 / float64: SNR, SFDR, headroom, bytes, cycles |
+
+Only defects that no application can accept are marked in red:
+
+- the filter is unstable with the rounded coefficients;
+- the C code is not bit-exact with the model (host or target);
+- internal saturation at the configured input level;
+- a large-scale oscillation (≥ −18 dBFS) after full-scale states;
+- a CPU load of 100 % or more.
+
+The result is spread over three tabs: **Datasheet** (the tables, the
+critical items and application notes), **Datasheet plots** (magnitude with
+the tolerance scheme, passband detail, group delay, step response, noise
+spectrum, output spectrum, idle oscillation, headroom per node, the
+comparison) and **Coefficients** (formats, every stored coefficient word and
+the word-length sweep).
+
+For the target figures pyhiir:
+
+- compiles the generated code with the target's compiler;
+- reports code, table and state bytes and the runtime helpers;
+- runs the self-test vectors on the target's instruction set (QEMU for
+  Cortex-M, the GDB simulator for RL78) to check that the code is bit-exact;
+- estimates cycles per sample and CPU load from the executed instruction
+  stream. Confirm the cycles on hardware with the generated benchmark.
 
 The target checks need `arm-none-eabi-gcc` and `qemu-system-arm`, or LLVM for
 Renesas RL78. They are found on `PATH`, in `/opt/arm/*/bin` or
 `~/toolchains/*/bin`, or through `PYHIIR_ARM_GCC` / `PYHIIR_RL78_CLANG`.
-Without them the other checks still run.
+Without them the rest of the datasheet is still computed.
 
-![LP/HP pair on RL78/G13 with the D16 datapath: the analysis flags the noise and the 16-bit coefficients](https://raw.githubusercontent.com/asanza/pyhiir/main/doc/ui_robustness.png)
+![Datasheet tab: an elliptic LP/HP pair in Q15 with the D32 datapath](https://raw.githubusercontent.com/asanza/pyhiir/main/doc/ui_datasheet.png)
 
 **Export C…** writes a package into a folder:
 
 | file | contents |
 |---|---|
-| `xx.h` | the filter, as header-only C99 that works with a 16- or 32-bit `int`. Its header comment holds the spec, the implementation, the analysis summary, the target cost and a design hash. |
+| `xx.h` | the filter, as header-only C99 that works with a 16- or 32-bit `int`. Its header comment holds the spec, the implementation, the datasheet's key figures, the target cost and a design hash. |
 | `xx_test.c` | `int xx_selftest(void)`: step, noise, worst-case and clipping vectors with the bit-exact expected outputs. It returns the number of mismatches. Build it once into the firmware. |
 | `xx_bench.c` | cycles per sample on the target (DWT, SysTick or your own timer) |
 | `README.txt` | integration notes: call order, headroom, one state per channel |
@@ -238,22 +254,22 @@ The header has a few entry points:
 - `xx_process()`;
 - `xx_process_frames()` for interleaved multi-channel data.
 
-**Report PDF…** writes one archive report per filter:
+**Report PDF…** writes the datasheet of one filter as a PDF, typeset with
+[Typst](https://typst.app):
 
-- cover and verdicts;
-- specification and implementation;
-- structure and coefficients;
-- frequency response;
-- every check with its plot;
-- target cost table;
-- C listing;
-- design file.
+- title, specification, implementation, the critical box and the key figures;
+- every section as a table (ideal, implemented, unit, conditions), each
+  followed by its figures;
+- the implementations compared;
+- application notes, the definition of every parameter and how it was
+  measured;
+- the generated header.
 
-The design JSON is also embedded in the PDF, so **File → Load design** opens a
+The design JSON is attached to the PDF, so **File → Load design** opens a
 report and reproduces the same C code (same design hash).
 **File → Save design** writes the `.pyhiir.json` on its own.
 
-![PDF report: cover, frequency response, robustness checks and plots](https://raw.githubusercontent.com/asanza/pyhiir/main/doc/ui_report.png)
+![PDF datasheet: first page, tables and figures](https://raw.githubusercontent.com/asanza/pyhiir/main/doc/ui_report.png)
 
 ## Library Usage Examples
 
@@ -296,13 +312,12 @@ print(abs(g.freq_response([50, 100, 150])))  # [1. 1. 1.]
 A format string such as `'Q15'` means the D32 datapath with error feedback, as
 before. `Impl(...)` chooses everything explicitly.
 
-### Robustness analysis, targets and reports
+### Datasheet, targets and reports
 
 ```python
 from pyhiir.dcblock import DCBAllpass
 from pyhiir.fixedpoint import Impl
-from pyhiir.analysis import analyze
-from pyhiir import targets
+from pyhiir.datasheet import build
 from pyhiir.report import Project, export_package, report_pdf
 
 d = DCBAllpass(1000, f_c=0.5, order=3)
@@ -310,16 +325,21 @@ p = Project.from_design(d, Impl('Q15', 'D32', 'auto', 'ef'),
                         target='cortex-m0plus', level_db=-6, clock_hz=48e6)
 imp = p.resolved()                          # guard bits for inputs up to -6 dBFS
 
-a = analyze(d, imp, level=p.level)
-print("\n".join(a.summary_lines()))         # OK / WARN / FAIL per check
+ds = build(d, imp, level=p.level, target=p.target, clock_hz=p.clock_hz)
+for c in ds.critical:                       # only the unacceptable defects
+    print("CRITICAL", c.title)
+for sec in ds.sections:
+    for r in sec.rows:
+        print(f"{r.name:45s} {r.ideal:>10s} {r.impl:>10s} {r.unit:8s} {r.cond}")
+print("\n".join(ds.key_figures()))         # the summary in the C header
 
-cost = targets.cost(d, imp, 'cortex-m0plus', clock_hz=48e6)   # needs the toolchain
-print(cost['code_bytes'], cost['state_bytes'], cost['cycles_avg'])
-print(targets.verify(d, imp, 'cortex-m0plus')['ok'])           # bit-exact in QEMU
-
-export_package(p, 'out/', a, cost)          # dcb.h, dcb_test.c, dcb_bench.c, README.txt
-report_pdf(p, 'dcb_report.pdf', a, [cost])
+export_package(p, 'out/', ds, ds.target)    # dcb.h, dcb_test.c, dcb_bench.c, README.txt
+report_pdf(p, 'dcb_datasheet.pdf', ds)      # the datasheet as a PDF
 ```
+
+`build(..., target=None)` skips the target figures; the size and cycle
+figures need the toolchain (see above). `pyhiir.targets.cost()` and
+`pyhiir.targets.verify()` give them directly.
 
 ### Hilbert Transformer
 ```python

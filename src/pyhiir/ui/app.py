@@ -14,10 +14,10 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QSplitter, QVBoxLayout, QHBoxLayout,
     QFormLayout, QGroupBox, QLabel, QDoubleSpinBox, QSpinBox, QComboBox,
     QPushButton, QTabWidget, QTextEdit, QListWidget, QSizePolicy, QCheckBox,
-    QStatusBar, QScrollArea, QFileDialog, QMessageBox, QProgressBar, QListWidgetItem,
+    QStatusBar, QScrollArea, QFileDialog, QMessageBox, QProgressBar, QTextBrowser,
 )
 from PySide6.QtCore import Qt, Signal, QThread
-from PySide6.QtGui import QFont, QGuiApplication, QColor, QAction
+from PySide6.QtGui import QFont, QGuiApplication, QAction
 
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
 from matplotlib.figure import Figure
@@ -36,10 +36,11 @@ try:
         TEXT, MUTED, C_COMBINED, C_BRANCH_X, C_BRANCH_Y, C_PHASE, C_GD)
     from ..allpass import ascii_tf as _ascii_tf
     from ..fixedpoint import Impl, DATAPATH_TEXT, ROUNDING_TEXT
-    from ..analysis import analyze
-    from ..targets import TARGETS, cost as target_cost, verify as target_verify
-    from ..report import (Project, load_project, design_hash, export_package, report_pdf,
-                          PLOTS, phase_and_delay, robust_ylim)
+    from ..datasheet import build as build_datasheet, Cancelled, phase_and_delay
+    from .. import dsplots
+    from ..dsplots import robust_ylim
+    from ..targets import TARGETS
+    from ..report import Project, load_project, design_hash, export_package, report_pdf
 except ImportError:
     _root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
     if _root not in sys.path:
@@ -56,10 +57,12 @@ except ImportError:
         TEXT, MUTED, C_COMBINED, C_BRANCH_X, C_BRANCH_Y, C_PHASE, C_GD)
     from src.pyhiir.allpass import ascii_tf as _ascii_tf
     from src.pyhiir.fixedpoint import Impl, DATAPATH_TEXT, ROUNDING_TEXT
-    from src.pyhiir.analysis import analyze
-    from src.pyhiir.targets import TARGETS, cost as target_cost, verify as target_verify
+    from src.pyhiir.datasheet import build as build_datasheet, Cancelled, phase_and_delay
+    from src.pyhiir import dsplots
+    from src.pyhiir.dsplots import robust_ylim
+    from src.pyhiir.targets import TARGETS
     from src.pyhiir.report import (Project, load_project, design_hash, export_package,
-                                   report_pdf, PLOTS, phase_and_delay, robust_ylim)
+                                   report_pdf)
 
 import matplotlib
 matplotlib.rcParams.update(MPL_RC)
@@ -591,7 +594,7 @@ class AllpassExplorerPanel(QWidget):
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-# Implementation choices, robustness view, background work
+# Implementation choices, datasheet view, background work
 # ═══════════════════════════════════════════════════════════════════════════
 
 _DATA = ["Q15", "Q31", "Q7", "float32", "float64"]
@@ -627,7 +630,7 @@ class ImplBox(QGroupBox):
             self.cb_dp.addItem(txt, k)
         f.addRow("Datapath:", self.cb_dp)
         self.cb_guard = QComboBox()
-        self.cb_guard.addItem("auto (from the analysis)", "auto")
+        self.cb_guard.addItem("auto (for the input level)", "auto")
         for g in range(0, 9):
             self.cb_guard.addItem(str(g), g)
         self.cb_guard.setToolTip("Bits above full scale inside the filter: internal nodes can "
@@ -640,7 +643,8 @@ class ImplBox(QGroupBox):
         f.addRow("Rounding:", self.cb_round)
         self.sp_level = QDoubleSpinBox()
         self.sp_level.setRange(-60, 0); self.sp_level.setDecimals(1); self.sp_level.setSuffix(" dBFS")
-        self.sp_level.setToolTip("Largest input magnitude the analysis assumes")
+        self.sp_level.setToolTip("Largest input magnitude: sets auto guard bits and the "
+                                 "datasheet's saturation test")
         f.addRow("Input level:", self.sp_level)
         self.sp_clock = QDoubleSpinBox()
         self.sp_clock.setRange(0.1, 2000); self.sp_clock.setDecimals(1); self.sp_clock.setSuffix(" MHz")
@@ -726,14 +730,15 @@ class ImplBox(QGroupBox):
 
 
 def _action_buttons(panel, design_text):
-    """Design / Analyze on top, Export C / Report below; returns the widget."""
+    """Design / Datasheet on top, Export C / Report below; returns the widget."""
     box = QWidget()
     g = QVBoxLayout(box); g.setContentsMargins(0, 0, 0, 0); g.setSpacing(4)
     row1, row2 = QHBoxLayout(), QHBoxLayout()
     btn = QPushButton(design_text)
     btn.clicked.connect(panel._design)
-    panel.btn_analyze = QPushButton("Analyze")
-    panel.btn_analyze.setToolTip("Robustness checks, plus size / cycles on the target")
+    panel.btn_analyze = QPushButton("Datasheet")
+    panel.btn_analyze.setToolTip("What the implementation achieves: response, noise, idle "
+                                 "behaviour, levels, timing, size and cycles on the target")
     panel.btn_export = QPushButton("Export C…")
     panel.btn_export.setToolTip("Folder with xx.h, xx_test.c, xx_bench.c, README.txt, "
                                 "xx.pyhiir.json")
@@ -786,69 +791,234 @@ class Worker(QThread):
         self.done.emit(res)
 
 
-class _Cancelled(Exception):
-    pass
+_Cancelled = Cancelled
 
 
-def run_analysis(project, progress, with_target=True):
-    """Analysis + cost and bit-exact check on the project's target."""
+def run_datasheet(project, progress):
+    """The datasheet of the project (with size, cycles and the bit-exact run
+    on the project's target)."""
     d = project.design()
     imp = project.resolved(d)
-
-    def prog(i, n, title):
-        if progress(0.8 * i / max(n, 1), f"Analysis: {title}"):
-            raise _Cancelled()
-        return False
-
-    a = analyze(d, imp, level=project.level, progress=prog)
-    cost = None
-    if with_target and project.target:
-        if progress(0.82, f"Target {TARGETS[project.target].name}: compile, size, cycles"):
-            raise _Cancelled()
-        cost = target_cost(d, imp, project.target, clock_hz=project.clock_hz)
-        if cost.get('available'):
-            if progress(0.95, "Target: bit-exact check in the emulator"):
-                raise _Cancelled()
-            try:
-                cost['bit_exact'] = target_verify(d, imp, project.target, n=64)['ok']
-            except Exception as e:
-                cost['verify_error'] = str(e)
-    progress(1.0, "done")
-    return dict(analysis=a, cost=cost, hash=design_hash(d, imp, project.c_prefix(d)))
+    ds = build_datasheet(d, imp, level=project.level, target=project.target or None,
+                         clock_hz=project.clock_hz, progress=progress)
+    return dict(datasheet=ds, cost=ds.target, hash=design_hash(d, imp, project.c_prefix(d)))
 
 
-class RobustnessView(QWidget):
-    """Traffic-light list of the checks; the selected one is plotted."""
+_SHEET_CSS = ("body{font-family:sans-serif;font-size:12px;color:#191919;background:#ffffff}"
+           "h2{color:#1d4f91;font-size:14px;margin:12px 0 2px 0;border-bottom:1px solid #1d4f91}"
+           ".intro{color:#5f6368;font-size:11px}"
+           "th{background:#e6ebf2;text-align:left;padding:2px 6px}"
+           "td{padding:2px 6px;border-bottom:1px solid #e3e5e8}"
+           ".num{text-align:right}.dim{color:#5f6368}.cond{color:#5f6368;font-size:11px}"
+           ".crit{color:#c62828;font-weight:bold;background:#fdecea}")
+
+
+def _rows_html(rows):
+    from html import escape as e
+    out = ["<table width='100%' cellspacing='0'><tr><th>Parameter</th>"
+           "<th class='num'>Ideal</th><th class='num'>Implemented</th><th>Unit</th>"
+           "<th>Conditions</th></tr>"]
+    for r in rows:
+        cls = " class='crit'" if r.crit else ""
+        out.append(f"<tr{cls}><td title='{e(r.help)}'>{e(r.name)}</td>"
+                   f"<td class='num dim'>{e(r.ideal)}</td>"
+                   f"<td class='num'><b>{e(r.impl)}</b></td><td class='dim'>{e(r.unit)}</td>"
+                   f"<td class='cond'>{e(r.cond)}</td></tr>")
+    out.append("</table>")
+    return "".join(out)
+
+
+def datasheet_html(ds, project, h, skip=('coef',)):
+    """The datasheet as HTML for QTextBrowser (light, like the PDF)."""
+    from html import escape as e
+    out = [f"<html><head><style>{_SHEET_CSS}</style></head><body>"]
+    out.append(f"<div style='font-size:16px;font-weight:bold'>{e(ds.title)}</div>"
+               f"<div class='dim'>{e(ds.label)} · inputs up to {project.level_db:+.1f} dBFS · "
+               f"design {e(h)} · {ds.runtime_s:.1f} s</div>")
+    if ds.critical:
+        out.append("<table width='100%' cellspacing='0' style='margin-top:8px'>"
+                   "<tr><td class='crit' style='border-left:4px solid #c62828;padding:6px'>"
+                   "Critical — not usable as implemented<br>")
+        for c in ds.critical:
+            out.append(f"<span style='font-weight:bold'>{e(c.title)}:</span> "
+                       f"<span style='font-weight:normal'>{e(c.text)}</span><br>")
+        out.append("</td></tr></table>")
+    else:
+        out.append("<p style='background:#f4f6f9;padding:6px'><b>No critical defect found.</b> "
+                   "<span class='dim'>Checked: stability, bit-exact C code, internal saturation "
+                   "at the input level, large-scale oscillation, real-time load.</span></p>")
+    for sec in ds.sections:
+        if sec.key in skip:
+            continue
+        out.append(f"<h2>{e(sec.title)}</h2>")
+        if sec.intro:
+            out.append(f"<div class='intro'>{e(sec.intro)}</div>")
+        if sec.rows:
+            out.append(_rows_html(sec.rows))
+    if ds.comparison:
+        out.append("<h2>Implementations compared</h2><table width='100%' cellspacing='0'>"
+                   "<tr><th>Implementation</th><th class='num'>SNR [dB]</th>"
+                   "<th class='num'>SFDR [dBc]</th><th class='num'>Cycles</th>"
+                   "<th class='num'>Load [%]</th></tr>")
+        f = lambda v, nd=1: '—' if v is None else f"{v:.{nd}f}"
+        for c in ds.comparison:
+            b = ("<b>", "</b>") if c.get('current') else ("", "")
+            if not c.get('stable', True):
+                out.append(f"<tr><td>{b[0]}{e(c['label'])}{b[1]}</td><td colspan='4' "
+                           "class='dim'>unstable</td></tr>")
+                continue
+            out.append(f"<tr><td>{b[0]}{e(c['label'])}{b[1]}</td>"
+                       f"<td class='num'>{f(c.get('snr'))}</td><td class='num'>{f(c.get('sfdr'))}</td>"
+                       f"<td class='num'>{f(c.get('cycles'), 0)}</td>"
+                       f"<td class='num'>{f(100 * c['load'], 2) if c.get('load') is not None else '—'}"
+                       "</td></tr>")
+        out.append("</table>")
+    if ds.notes:
+        out.append("<h2>Application notes</h2><ul>" +
+                   "".join(f"<li>{e(n)}</li>" for n in ds.notes) + "</ul>")
+    out.append("<p class='intro'>Hover a parameter for its definition. Figures: the "
+               "Datasheet plots tab. Coefficients: their own tab. Report PDF… writes all of it "
+               "as one document.</p></body></html>")
+    return "".join(out)
+
+
+def coefficients_html(ds):
+    from html import escape as e
+    sec = ds.section('coef')
+    out = [f"<html><head><style>{_SHEET_CSS}</style></head><body>",
+           f"<div style='font-size:15px;font-weight:bold'>Coefficients — {e(ds.label)}</div>"]
+    if sec is None:
+        return "".join(out) + "</body></html>"
+    out.append(_rows_html(sec.rows))
+    t = sec.table
+    if t:
+        out.append("<h2>Values</h2><div class='intro'>Ideal: the designed coefficient. Stored "
+                   "word: the integer in the C code, in the given Q format. Error: stored value "
+                   "minus ideal.</div><table width='100%' cellspacing='0'><tr>"
+                   + "".join(f"<th{'' if i < 3 else ' class=num'}>{e(c)}</th>"
+                             for i, c in enumerate(t['cols'])) + "</tr>")
+        for r in t['rows']:
+            out.append("<tr>" + "".join(
+                f"<td{'' if i < 3 else ' class=num'} style='font-family:monospace'>{e(c)}</td>"
+                for i, c in enumerate(r)) + "</tr>")
+        out.append("</table>")
+    else:
+        out.append("<p class='dim'>This structure has no multiplier coefficients: shifts "
+                   "and exact sums only.</p>")
+    return "".join(out) + "</body></html>"
+
+
+def _figure_canvas():
+    fig = Figure(figsize=(6, 3.6), facecolor='white')
+    cv = FigureCanvasQTAgg(fig)
+    cv.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+    return fig, cv
+
+
+def _draw_figure(fig, cv, key, ds):
+    fig.clf()
+    drawn = False
+    if ds is not None and key:
+        with matplotlib.rc_context({'axes.facecolor': 'white', 'text.color': dsplots.INK,
+                                    'axes.labelcolor': dsplots.INK2}):
+            drawn = dsplots.draw(key, fig, ds)
+        try:
+            fig.tight_layout(pad=0.8)
+        except Exception:                           # pragma: no cover
+            pass
+    cv.draw()
+    return drawn
+
+
+class DatasheetPlots(QWidget):
+    """The datasheet's figures, one at a time."""
+    def __init__(self):
+        super().__init__()
+        v = QVBoxLayout(self); v.setContentsMargins(4, 4, 4, 4)
+        self.cb_plot = QComboBox()
+        self.cb_plot.currentIndexChanged.connect(self._show)
+        self.fig, self.cv = _figure_canvas()
+        self.tb = NavigationToolbar2QT(self.cv, self)
+        self.caption = QLabel(""); self.caption.setWordWrap(True)
+        self.caption.setStyleSheet(f"color: {MUTED};")
+        top = QHBoxLayout(); top.addWidget(QLabel("Figure:")); top.addWidget(self.cb_plot, 1)
+        top.addWidget(self.tb)
+        v.addLayout(top); v.addWidget(self.cv, stretch=1); v.addWidget(self.caption)
+        self._ds = None
+
+    def clear(self):
+        self._ds = None
+        self.cb_plot.clear(); self.caption.clear()
+        self.fig.clf(); self.cv.draw()
+
+    def show_datasheet(self, ds):
+        self._ds = ds
+        self.cb_plot.blockSignals(True)
+        self.cb_plot.clear()
+        for key, title in dsplots.available(ds):
+            if key != 'wordlength':                 # in the Coefficients tab
+                self.cb_plot.addItem(title, key)
+        self.cb_plot.blockSignals(False)
+        self.cb_plot.setCurrentIndex(0)
+        self._show(0)
+
+    def _show(self, idx):
+        if self._ds is None or idx < 0:
+            return
+        key = self.cb_plot.itemData(idx)
+        _draw_figure(self.fig, self.cv, key, self._ds)
+        self.caption.setText(dsplots.CAPTIONS.get(key, ''))
+
+
+class CoefficientsView(QWidget):
+    """Coefficient format, pole radius, word length and every value."""
+    def __init__(self):
+        super().__init__()
+        v = QVBoxLayout(self); v.setContentsMargins(4, 4, 4, 4)
+        split = QSplitter(Qt.Vertical)
+        self.text = QTextBrowser()
+        self.text.setStyleSheet("QTextBrowser { background: #ffffff; color: #191919; }")
+        self.fig, self.cv = _figure_canvas()
+        split.addWidget(self.text); split.addWidget(self.cv)
+        split.setStretchFactor(0, 3); split.setStretchFactor(1, 2)
+        split.setSizes([520, 300])
+        v.addWidget(split)
+
+    def clear(self):
+        self.text.clear(); self.fig.clf(); self.cv.draw()
+
+    def show_datasheet(self, ds):
+        self.text.setHtml(coefficients_html(ds))
+        if not _draw_figure(self.fig, self.cv, 'wordlength', ds):
+            self.cv.draw()
+
+
+class DatasheetView(QWidget):
+    """The datasheet tables; its figures and coefficients live in the
+    companion views (self.plots, self.coefs), shown as separate tabs."""
     def __init__(self):
         super().__init__()
         v = QVBoxLayout(self); v.setContentsMargins(4, 4, 4, 4)
         top = QHBoxLayout()
-        self.lbl = QLabel("Design a filter, then press Analyze.")
+        self.lbl = QLabel("Design a filter, then press Datasheet.")
         self.lbl.setStyleSheet("font-size: 13px; font-weight: 600;")
         self.bar = QProgressBar(); self.bar.setRange(0, 1000); self.bar.setVisible(False)
         self.btn_cancel = QPushButton("Cancel"); self.btn_cancel.setVisible(False)
         top.addWidget(self.lbl, stretch=1); top.addWidget(self.bar, stretch=1)
         top.addWidget(self.btn_cancel)
         v.addLayout(top)
-        split = QSplitter(Qt.Horizontal)
-        self.list = QListWidget()
-        self.list.setWordWrap(True)
-        self.list.currentRowChanged.connect(self._show)
-        split.addWidget(self.list)
-        right = QWidget(); rv = QVBoxLayout(right); rv.setContentsMargins(0, 0, 0, 0)
-        self.cv = Canvas(nrows=1, figsize=(6, 3.4))
-        self.txt = QTextEdit(); self.txt.setReadOnly(True); self.txt.setMaximumHeight(150)
-        rv.addWidget(self.cv, stretch=1); rv.addWidget(self.txt)
-        split.addWidget(right)
-        split.setStretchFactor(0, 2); split.setStretchFactor(1, 3)
-        v.addWidget(split, stretch=1)
-        self._items = []
-        self._design = None
+        self.text = QTextBrowser()
+        self.text.setOpenLinks(False)
+        self.text.setStyleSheet("QTextBrowser { background: #ffffff; color: #191919; }")
+        v.addWidget(self.text, stretch=1)
+        self.plots = DatasheetPlots()
+        self.coefs = CoefficientsView()
+        self._ds = None
 
-    def clear(self, msg="Not analysed: press Analyze."):
-        self.list.clear(); self._items = []
+    def clear(self, msg="No datasheet yet: press Datasheet."):
+        self._ds = None
         self.lbl.setText(msg); self.lbl.setStyleSheet("font-size: 13px; font-weight: 600;")
-        self.cv.clear(); self.cv.draw(); self.txt.clear()
+        self.text.clear(); self.plots.clear(); self.coefs.clear()
 
     def busy(self, on, frac=0.0, text=""):
         self.bar.setVisible(on); self.btn_cancel.setVisible(on)
@@ -857,67 +1027,16 @@ class RobustnessView(QWidget):
             self.bar.setTextVisible(True)
 
     def show_result(self, design, impl, res, project):
-        a, cost = res['analysis'], res['cost']
-        self._design, self._impl = design, impl
-        self.list.clear(); self._items = []
-        col = {'ok': GREEN, 'warn': ORANGE, 'fail': RED, 'info': PURPLE}
-        self.lbl.setText(f"Verdict: {a.verdict.upper()}   ·   inputs ≤ {project.level_db:+.1f} dBFS"
-                         f"   ·   design {res['hash']}")
-        self.lbl.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {col[a.verdict]};")
-        for c in a.checks:
-            it = QListWidgetItem(f"●  {c.title}\n     {c.summary}")
-            it.setForeground(QColor(col[c.verdict]))
-            self.list.addItem(it)
-            self._items.append(('check', c))
-        if cost:
-            if cost.get('available'):
-                be = cost.get('bit_exact')
-                v = 'fail' if be is False else 'info'
-                s = (f"{cost.get('code_bytes')} B code, {cost.get('state_bytes')} B state, "
-                     + (f"≈{cost['cycles_avg']:.0f} cycles/sample, "
-                        f"{100 * cost['load']:.2f} % CPU" if 'load' in cost else "cycles n/a")
-                     + ("" if be is None else ("; bit-exact" if be else "; NOT bit-exact")))
-            else:
-                v, s = 'info', cost.get('reason', '')
-            it = QListWidgetItem(f"●  Target {cost.get('target')}\n     {s}")
-            it.setForeground(QColor(col[v]))
-            self.list.addItem(it)
-            self._items.append(('cost', cost))
-        self.list.setCurrentRow(0)
-
-    def _show(self, row):
-        if row < 0 or row >= len(self._items):
-            return
-        kind, obj = self._items[row]
-        self.cv.clear()
-        ax = self.cv.axs[0]
-        if kind == 'check':
-            drawn = obj.key in PLOTS and PLOTS[obj.key](ax, obj, self._design, self._impl)
-            if not drawn:
-                ax.set_axis_off()
-                ax.text(0.5, 0.5, f"{obj.title}: see the details below", ha='center',
-                        va='center', color=MUTED, transform=ax.transAxes)
-            self.txt.setPlainText("\n".join([f"{obj.verdict.upper()}  {obj.title}", obj.summary, ""]
-                                            + [f"· {d}" for d in obj.details]))
-        else:
-            ax.set_axis_off()
-            ax.text(0.5, 0.5, "Target cost: see the details below", ha='center', va='center',
-                    color=MUTED, transform=ax.transAxes)
-            lines = [f"{obj.get('target')}"]
-            for k in ('code_bytes', 'helper_bytes', 'const_bytes', 'state_bytes', 'cycles_avg',
-                      'cycles_max', 'instructions', 'load', 'bit_exact', 'method', 'reason',
-                      'cycles_error', 'verify_error'):
-                if k in obj:
-                    val = obj[k]
-                    if k == 'load':
-                        val = f"{100 * val:.3f} %"
-                    lines.append(f"  {k:14s} {val}")
-            if obj.get('helpers'):
-                lines.append("  helpers        " + ", ".join(f"{h} ({b} B)" for h, b in obj['helpers'].items()))
-            lines += [f"  · {n}" for n in obj.get('notes', [])]
-            self.txt.setPlainText("\n".join(lines))
-        self.cv.fig.tight_layout(pad=1.6)
-        self.cv.draw()
+        ds = res['datasheet']
+        self._ds = ds
+        n = len(ds.critical)
+        self.lbl.setText((f"{n} critical defect{'s' if n != 1 else ''}" if n else
+                          "Datasheet") + f"   ·   {ds.label}   ·   design {res['hash']}")
+        self.lbl.setStyleSheet("font-size: 13px; font-weight: 700;"
+                               + (f" color: {RED};" if n else ""))
+        self.text.setHtml(datasheet_html(ds, project, res['hash']))
+        self.plots.show_datasheet(ds)
+        self.coefs.show_datasheet(ds)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1288,14 +1407,18 @@ class PlotPanel(QWidget):
         self._step_idx = self.tabs.addTab(w4, "Step Response")
         self.tabs.setTabVisible(self._step_idx, False)
 
-        # Robustness tab (DC blocker, LP / HP)
-        self.robust = RobustnessView()
-        self._rob_idx = self.tabs.addTab(self.robust, "Robustness")
-        self.tabs.setTabVisible(self._rob_idx, False)
+        # Datasheet tab (DC blocker, LP / HP)
+        self.sheet = DatasheetView()
+        self._sheet_idx = self.tabs.addTab(self.sheet, "Datasheet")
+        self._dsplot_idx = self.tabs.addTab(self.sheet.plots, "Datasheet plots")
+        self._coef_idx = self.tabs.addTab(self.sheet.coefs, "Coefficients")
+        for i in (self._sheet_idx, self._dsplot_idx, self._coef_idx):
+            self.tabs.setTabVisible(i, False)
 
     def _show_step(self, visible):
         self.tabs.setTabVisible(self._step_idx, visible)
-        self.tabs.setTabVisible(self._rob_idx, visible)
+        for i in (self._sheet_idx, self._dsplot_idx, self._coef_idx):
+            self.tabs.setTabVisible(i, visible)
 
     def _freqz(self, b, a, fs, n=8192):
         w, h = freqz(b, a, worN=n)
@@ -1961,7 +2084,7 @@ class MainWindow(QMainWindow):
         self.dcb_panel.designed.connect(self._on_dcblocker)
         self.lphp_panel.designed.connect(self._on_lphp)
         self._last = {}            # panel → last design result
-        self._cache = {}           # project key → analysis result
+        self._cache = {}           # project key → datasheet result
         self._worker = None
         for panel in (self.dcb_panel, self.lphp_panel):
             panel.action.connect(lambda name, p=panel: self._action(p, name))
@@ -1998,7 +2121,7 @@ class MainWindow(QMainWindow):
         splitter.setStretchFactor(1, 1)
         self.setCentralWidget(splitter)
 
-        self.plot_panel.robust.btn_cancel.clicked.connect(self._cancel)
+        self.plot_panel.sheet.btn_cancel.clicked.connect(self._cancel)
         m = self.menuBar().addMenu("&File")
         for text, slot, key in (("&Load design…", self._load_design, "Ctrl+O"),
                                 ("&Save design…", self._save_design, "Ctrl+S"),
@@ -2027,9 +2150,9 @@ class MainWindow(QMainWindow):
     def _show_cached(self, r):
         res = self._cache.get(self._key(r['project']))
         if res:
-            self.plot_panel.robust.show_result(r['design'], r['impl'], res, r['project'])
+            self.plot_panel.sheet.show_result(r['design'], r['impl'], res, r['project'])
         else:
-            self.plot_panel.robust.clear()
+            self.plot_panel.sheet.clear()
 
     def _action(self, panel, name):
         panel = panel or self._current_panel()
@@ -2038,18 +2161,18 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "pyhiir", "Design a DC blocker or an LP / HP pair first.")
             return
         if name == 'analyze':
-            self._ensure_analysis(r, None, force=True)
+            self._ensure_datasheet(r, None, force=True)
         elif name == 'export':
-            self._ensure_analysis(r, lambda res: self._export(r, res))
+            self._ensure_datasheet(r, lambda res: self._export(r, res))
         elif name == 'report':
-            self._ensure_analysis(r, lambda res: self._report(r, res))
+            self._ensure_datasheet(r, lambda res: self._report(r, res))
 
     def _start(self, fn, on_done, title):
         if self._worker is not None and self._worker.isRunning():
             self.status.showMessage("Busy: wait for the running job or cancel it.")
             return False
-        view = self.plot_panel.robust
-        self.plot_panel.tabs.setCurrentIndex(self.plot_panel._rob_idx)
+        view = self.plot_panel.sheet
+        self.plot_panel.tabs.setCurrentIndex(self.plot_panel._sheet_idx)
         view.busy(True, 0.0, title)
         w = Worker(fn, self)
         w.progress.connect(lambda f, t: view.busy(True, f, t))
@@ -2075,24 +2198,25 @@ class MainWindow(QMainWindow):
         if self._worker is not None:
             self._worker.cancelled = True
 
-    def _ensure_analysis(self, r, then, force=False):
+    def _ensure_datasheet(self, r, then, force=False):
         key = self._key(r['project'])
         if key in self._cache and not force:
-            self.plot_panel.robust.show_result(r['design'], r['impl'], self._cache[key],
+            self.plot_panel.sheet.show_result(r['design'], r['impl'], self._cache[key],
                                                r['project'])
             then(self._cache[key])
             return
 
         def done(res):
             self._cache[key] = res
-            self.plot_panel.robust.show_result(r['design'], r['impl'], res, r['project'])
-            a = res['analysis']
-            self.status.showMessage(f"Analysis: {a.verdict.upper()} in {a.runtime_s:.1f} s"
+            self.plot_panel.sheet.show_result(r['design'], r['impl'], res, r['project'])
+            ds = res['datasheet']
+            self.status.showMessage(f"Datasheet in {ds.runtime_s:.1f} s"
+                                    + (f"; {len(ds.critical)} critical" if ds.critical else "")
                                     + (f"; target {res['cost']['target']}" if res['cost'] else ""))
             if then:
                 then(res)
 
-        self._start(lambda prog: run_analysis(r['project'], prog), done, "Analysis…")
+        self._start(lambda prog: run_datasheet(r['project'], prog), done, "Datasheet…")
 
     def _export(self, r, res):
         prj = r['project']
@@ -2100,7 +2224,7 @@ class MainWindow(QMainWindow):
         if not folder:
             return
         try:
-            files = export_package(prj, folder, res['analysis'], res['cost'])
+            files = export_package(prj, folder, res['datasheet'], res['cost'])
         except Exception as e:
             QMessageBox.critical(self, "Export", str(e))
             return
@@ -2112,9 +2236,7 @@ class MainWindow(QMainWindow):
         path, _ = QFileDialog.getSaveFileName(self, "Save report", name, "PDF (*.pdf)")
         if not path:
             return
-        costs = [res['cost']] if res['cost'] else []
-        self._start(lambda prog: report_pdf(prj, path, res['analysis'], costs,
-                                            progress=lambda m: prog(0.5, f"Report: {m}")),
+        self._start(lambda prog: report_pdf(prj, path, res['datasheet'], progress=prog),
                     lambda p: self.status.showMessage(f"Report written: {p}"), "Report…")
 
     def _save_design(self):

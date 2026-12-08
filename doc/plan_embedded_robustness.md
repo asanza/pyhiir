@@ -352,3 +352,16 @@ All phases are implemented. Deviations from the plan:
   - mps2-an386 (M4 / M4F), mps2-an505 (M33), microbit (emulates an M0;
     ARMv6-M like the M0+).
   - The self-test vectors run through semihosting.
+
+## Datasheet (replaces the verdicts)
+
+The OK / WARN / FAIL verdicts were dropped: a threshold without the
+application's requirements misleads. `pyhiir.datasheet.build()` states what
+the implementation does, next to the ideal filter, in datasheet terms
+(tolerance scheme, −3 dB, flatness bands, SNR / ENOB / SFDR / THD / SINAD,
+settling, overshoot, headroom), with a definition of every parameter. Only
+five defects are marked critical: instability, C code that is not bit-exact,
+internal saturation at the configured level, large-scale oscillation, and a
+CPU load ≥ 100 %. The PDF is typeset with Typst
+(`src/pyhiir/templates/datasheet.typ`), the figures come from
+`pyhiir.dsplots`, shared with the GUI.

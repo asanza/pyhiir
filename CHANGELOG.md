@@ -25,15 +25,22 @@
   - works with a 16-bit `int`;
   - has `init_steady(x0)` and `process_frames()` (interleaved multi-channel);
   - has a `XX_MUL16` hook for a hardware multiplier.
-- **Robustness analysis** (`pyhiir.analysis.analyze`):
-  - quantised coefficients;
-  - node gains and guard bits;
-  - a bit-exact worst-case input run;
-  - noise and DC offset, predicted and measured;
-  - limit cycles;
-  - coefficient word length;
-  - transients;
-  - float notes.
+- **Datasheet** (`pyhiir.datasheet.build`): what an implementation achieves,
+  next to the ideal filter, in the terms of an ADC / DAC filter datasheet.
+  No pass / fail verdicts; each parameter has a definition.
+  - Response: passband edge and ripple, −3 dB frequency, flatness bands,
+    stopband attenuation, roll-off, group delay.
+  - Quantisation: passband / stopband noise, SNR, ENOB, effective stopband
+    attenuation, residual DC, SFDR, THD, SINAD.
+  - Idle behaviour, input levels, settling and overshoot, coefficients.
+  - Target size, cycles and load.
+  - A comparison of D16 / D32x16 / D32 / float32 / float64.
+
+  Only defects no application can accept are flagged as critical:
+  instability, C code that is not bit-exact, internal saturation at the input
+  level, large-scale oscillation, and a CPU load of 100 % or more.
+- **Measurement primitives** (`pyhiir.analysis`): node gains and guard bits,
+  worst-case inputs, noise prediction and measurement, word-length sweep.
 - **Targets** (`pyhiir.targets`): Cortex-M0+, M4, M33, M4F
   (arm-none-eabi-gcc) and RL78/G13 (LLVM for RL78). For each target:
   - code / table / state size;
@@ -46,16 +53,20 @@
   - project files (`.pyhiir.json`) with a design hash;
   - the C package: `xx.h`, `xx_test.c` (self-test), `xx_bench.c`,
     `README.txt`;
-  - a PDF archive report, which carries the design: "Load design" accepts
-    the PDF.
+  - the datasheet as a PDF, typeset with Typst. The design is attached to
+    the PDF, so "Load design" accepts it.
 - **GUI**:
   - Implementation group (target, data, datapath, guard bits, rounding,
     input level, clock, `init_steady`);
-  - Robustness tab, with a background worker and cancel;
+  - Datasheet, Datasheet plots and Coefficients tabs, with a background
+    worker and cancel;
   - Export C… and Report PDF… buttons;
   - a File menu (load / save design, exports).
 
 ### Changed
+
+- New dependency: `typst` (the PDF datasheet), a self-contained wheel of
+  about 34 MB.
 
 - The `fmt` / `ef` arguments become `impl`. It takes a format string, as
   before, or an `Impl`. `fmt='Q15'` and `ef=` still work for this release,
