@@ -24,12 +24,11 @@ from matplotlib.figure import Figure
 
 # ── imports: relative (package) or absolute (script) ─────────────────────
 try:
-    from ..allpass import (LowPass, HighPass, Hilbert, FirstOrderLP, FirstOrderHP,
-                           FirstOrderBS, ButterworthFilter, DCBlocker, QuarterBandBS,
-                           AllPassFirst, FilterMult, CrossoverPair, AllpassBranches)
-    from ..design  import (halfband, hilbert, first_order, first_order_bs, butterworth,
-                           dc_blocker, quarterband_bs, crossover as _crossover_design)
+    from ..allpass import (LowPass, HighPass, Hilbert, QuarterBandBS,
+                           CrossoverPair, AllpassBranches)
+    from ..design  import halfband, hilbert, crossover as _crossover_design
     from ..chain   import DecimatorChain
+    from ..lphp    import AllpassLPHP
     from ..dcblock import (DCBAllpass, DCBShift, DCBMovingAverage, DCBMultirate,
                            step_test as _dcb_step_test, lsb as _dcb_lsb)
     from .style    import (STYLE, MPL_RC, apply_dark_palette,
@@ -40,13 +39,11 @@ except ImportError:
     _root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
     if _root not in sys.path:
         sys.path.insert(0, _root)
-    from src.pyhiir.allpass import (LowPass, HighPass, Hilbert, FirstOrderLP, FirstOrderHP,
-                                    FirstOrderBS, ButterworthFilter, DCBlocker, QuarterBandBS,
-                                    AllPassFirst, FilterMult, CrossoverPair, AllpassBranches)
-    from src.pyhiir.design  import (halfband, hilbert, first_order, first_order_bs, butterworth,
-                                    dc_blocker, quarterband_bs,
-                                    crossover as _crossover_design)
+    from src.pyhiir.allpass import (LowPass, HighPass, Hilbert, QuarterBandBS,
+                                    CrossoverPair, AllpassBranches)
+    from src.pyhiir.design  import halfband, hilbert, crossover as _crossover_design
     from src.pyhiir.chain   import DecimatorChain
+    from src.pyhiir.lphp    import AllpassLPHP
     from src.pyhiir.dcblock import (DCBAllpass, DCBShift, DCBMovingAverage, DCBMultirate,
                                     step_test as _dcb_step_test, lsb as _dcb_lsb)
     from src.pyhiir.ui.style import (STYLE, MPL_RC, apply_dark_palette,
@@ -193,143 +190,6 @@ class SingleFilterPanel(QWidget):
             else:
                 coefs = halfband(fs, f_pass, f_stop=f_stop, **size)
             filt = [LowPass, HighPass, Hilbert][idx](coefs)
-            self.designed.emit(filt, fs)
-        except Exception as e:
-            from PySide6.QtWidgets import QMessageBox
-            QMessageBox.critical(self, "Design error", str(e))
-
-
-# ═══════════════════════════════════════════════════════════════════════
-# Left panel — 1st-Order Filters  (single-rate, no decimation)
-# ═══════════════════════════════════════════════════════════════════════
-
-_SCALAR_TYPES = [
-    "LP  (1st-order allpass)",
-    "HP  (1st-order allpass)",
-    "BS  (band-stop: LP + HP)",
-    "─" * 28,
-    "LP  (Butterworth)",
-    "HP  (Butterworth)",
-    "─" * 28,
-    "DC Blocker  H=(1−z⁻¹)/(1−r·z⁻¹)",
-]
-_SEP_IDXS = {3, 6}   # indices that are separators
-
-
-class ScalarFiltersPanel(QWidget):
-    """Single-rate filter design: LP/HP/BS (1st-order allpass), Butterworth, DC Blocker."""
-    designed = Signal(object, float)   # (filt, fs)
-
-    def __init__(self):
-        super().__init__()
-        scroll = QScrollArea(); scroll.setWidgetResizable(True)
-        inner  = QWidget()
-        lay    = QVBoxLayout(inner)
-        lay.setSpacing(10)
-        scroll_lay = QVBoxLayout(self)
-        scroll_lay.setContentsMargins(0, 0, 0, 0)
-        scroll_lay.addWidget(scroll)
-        scroll.setWidget(inner)
-
-        grp = QGroupBox("Filter Parameters")
-        form = QFormLayout(grp)
-        form.setSpacing(8)
-
-        self.cb_type = QComboBox()
-        self.cb_type.addItems(_SCALAR_TYPES)
-        self.cb_type.currentIndexChanged.connect(self._type_changed)
-        form.addRow("Type:", self.cb_type)
-
-        self.sp_fs = QDoubleSpinBox()
-        self.sp_fs.setRange(1, 1e9); self.sp_fs.setValue(1500); self.sp_fs.setSuffix(" Hz")
-        form.addRow("Fs:", self.sp_fs)
-
-        # f_low / f_pass
-        self.sp_fpass = QDoubleSpinBox()
-        self.sp_fpass.setRange(0.01, 1e8); self.sp_fpass.setValue(300)
-        self.sp_fpass.setSuffix(" Hz")
-        self.lbl_fpass = QLabel("f_pass / f_low:")
-        form.addRow(self.lbl_fpass, self.sp_fpass)
-
-        # f_high (BS only)
-        self.sp_fhigh = QDoubleSpinBox()
-        self.sp_fhigh.setRange(0.01, 1e8); self.sp_fhigh.setValue(375)
-        self.sp_fhigh.setSuffix(" Hz")
-        self.sp_fhigh.setVisible(False)
-        form.addRow("f_high (BS):", self.sp_fhigh)
-
-        # Order / sections
-        self.sp_order = QSpinBox()
-        self.sp_order.setRange(1, 32); self.sp_order.setValue(1)
-        self.lbl_order = QLabel("Order / sections:")
-        form.addRow(self.lbl_order, self.sp_order)
-
-        # DC Blocker r or f_c
-        self.sp_fc = QDoubleSpinBox()
-        self.sp_fc.setRange(0.001, 1000); self.sp_fc.setValue(10)
-        self.sp_fc.setSuffix(" Hz"); self.sp_fc.setVisible(False)
-        self.lbl_fc = QLabel("f_c (DC Blocker):")
-        self.lbl_fc.setVisible(False)
-        form.addRow(self.lbl_fc, self.sp_fc)
-
-        lay.addWidget(grp)
-
-        grp2 = QGroupBox("Plot options")
-        olay = QVBoxLayout(grp2)
-        self.chk_branches = QCheckBox("Show branches")
-        self.chk_branches.setChecked(True)
-        olay.addWidget(self.chk_branches)
-        lay.addWidget(grp2)
-
-        btn = QPushButton("⚡  Design Filter")
-        btn.clicked.connect(self._design)
-        lay.addWidget(btn)
-        lay.addStretch()
-
-    def _type_changed(self, idx):
-        if idx in _SEP_IDXS:
-            # snap to nearest valid item
-            self.cb_type.setCurrentIndex(idx + 1)
-            return
-        is_dc  = (idx == 7)
-        is_bs  = (idx == 2)
-        is_bw  = (idx in (4, 5))
-        is_ap  = (idx in (0, 1, 2))   # allpass-based
-        self.sp_fhigh.setVisible(is_bs)
-        self.sp_fc.setVisible(is_dc)
-        self.lbl_fc.setVisible(is_dc)
-        self.sp_fpass.setVisible(not is_dc)
-        self.lbl_fpass.setVisible(not is_dc)
-        self.sp_order.setVisible(not is_dc)
-        self.lbl_order.setVisible(not is_dc)
-        self.lbl_fpass.setText("f_low:" if is_bs else "f_pass:")
-        if is_bw:
-            self.lbl_order.setText("Order:")
-        else:
-            self.lbl_order.setText("Sections:")
-
-    def _design(self):
-        idx    = self.cb_type.currentIndex()
-        fs     = self.sp_fs.value()
-        f_pass = self.sp_fpass.value()
-        n      = self.sp_order.value()
-        try:
-            if idx == 0:    # LP allpass
-                filt = FirstOrderLP(first_order(fs, f_pass, n=n))
-            elif idx == 1:  # HP allpass
-                filt = FirstOrderHP(first_order(fs, f_pass, n=n))
-            elif idx == 2:  # BS
-                f_high = self.sp_fhigh.value()
-                b_low, b_high = first_order_bs(fs, f_pass, f_high, n=n)
-                filt = FirstOrderBS(b_low, b_high)
-            elif idx == 4:  # Butterworth LP
-                filt = butterworth(fs, f_pass, order=n, ftype='LP')
-            elif idx == 5:  # Butterworth HP
-                filt = butterworth(fs, f_pass, order=n, ftype='HP')
-            elif idx == 7:  # DC Blocker
-                filt = dc_blocker(fs, self.sp_fc.value())
-            else:
-                return
             self.designed.emit(filt, fs)
         except Exception as e:
             from PySide6.QtWidgets import QMessageBox
@@ -938,6 +798,159 @@ class DCBlockerPanel(QWidget):
 
 
 # ═══════════════════════════════════════════════════════════════════════════
+# Left panel — LP / HP pair at any cutoff
+# ═══════════════════════════════════════════════════════════════════════════
+
+_LPHP_KINDS = [("Elliptic  (symmetric)", "ellip"), ("Butterworth", "butter")]
+
+
+class LPHPPanel(QWidget):
+    designed = Signal(object)   # dict: design, fmt, ef, res, code, show_*, log_x
+
+    def __init__(self):
+        super().__init__()
+        scroll = QScrollArea(); scroll.setWidgetResizable(True)
+        inner  = QWidget()
+        lay    = QVBoxLayout(inner); lay.setSpacing(10)
+        sl = QVBoxLayout(self); sl.setContentsMargins(0, 0, 0, 0)
+        sl.addWidget(scroll); scroll.setWidget(inner)
+        self._code = ""
+
+        grp = QGroupBox("Low-pass / High-pass")
+        form = QFormLayout(grp); form.setSpacing(8)
+        self._form = form
+
+        self.cb_kind = QComboBox()
+        self.cb_kind.addItems([k for k, _ in _LPHP_KINDS])
+        form.addRow("Approximation:", self.cb_kind)
+
+        self.cb_mode = QComboBox()
+        self.cb_mode.addItems(["Order + f_c", "Band edges (auto order)"])
+        form.addRow("Design by:", self.cb_mode)
+
+        self.sp_fs = QDoubleSpinBox()
+        self.sp_fs.setRange(1, 1e9); self.sp_fs.setValue(48000); self.sp_fs.setSuffix(" Hz")
+        form.addRow("Fs:", self.sp_fs)
+
+        self.sp_fc = QDoubleSpinBox()
+        self.sp_fc.setDecimals(4)
+        self.sp_fc.setRange(0.0001, 1e8); self.sp_fc.setValue(1000); self.sp_fc.setSuffix(" Hz")
+        self.sp_fc.setToolTip("−3 dB frequency of both outputs")
+        form.addRow("f_c (−3 dB):", self.sp_fc)
+
+        self.sp_n = QSpinBox()
+        self.sp_n.setRange(1, 41); self.sp_n.setSingleStep(2); self.sp_n.setValue(5)
+        self.sp_n.setToolTip("Odd order: even orders do not split into two real allpass branches")
+        form.addRow("Order N (odd):", self.sp_n)
+
+        self.sp_fpass = QDoubleSpinBox()
+        self.sp_fpass.setDecimals(4)
+        self.sp_fpass.setRange(0.0001, 1e8); self.sp_fpass.setValue(900); self.sp_fpass.setSuffix(" Hz")
+        self.sp_fpass.setToolTip("LP passband edge = HP stopband edge")
+        form.addRow("f_pass (LP):", self.sp_fpass)
+
+        self.sp_fstop = QDoubleSpinBox()
+        self.sp_fstop.setDecimals(4)
+        self.sp_fstop.setRange(0.0001, 1e8); self.sp_fstop.setValue(1100); self.sp_fstop.setSuffix(" Hz")
+        self.sp_fstop.setToolTip("LP stopband edge = HP passband edge")
+        form.addRow("f_stop (LP):", self.sp_fstop)
+
+        self.sp_att = QDoubleSpinBox()
+        self.sp_att.setRange(10, 200); self.sp_att.setValue(70); self.sp_att.setSuffix(" dB")
+        self.sp_att.setToolTip("Stopband attenuation of both outputs")
+        form.addRow("Attenuation:", self.sp_att)
+
+        note = QLabel("H_LP = (A0 + A1)/2,  H_HP = (A0 − A1)/2,  |H_LP|² + |H_HP|² = 1.\n"
+                      "Both outputs reach the attenuation; the passband ripple "
+                      "follows from it.")
+        note.setStyleSheet("color: gray; font-size: 10px;")
+        note.setWordWrap(True)
+        form.addRow(note)
+        lay.addWidget(grp)
+
+        grp2 = QGroupBox("Implementation")
+        f2 = QFormLayout(grp2); f2.setSpacing(8)
+        self.cb_fmt = QComboBox()
+        self.cb_fmt.addItems(_DCB_FORMATS)
+        f2.addRow("Format:", self.cb_fmt)
+        self.chk_ef = QCheckBox("Error feedback (keep dropped bits)")
+        self.chk_ef.setChecked(True)
+        f2.addRow(self.chk_ef)
+        lay.addWidget(grp2)
+
+        grp3 = QGroupBox("Display")
+        dl = QVBoxLayout(grp3)
+        self.chk_lp = QCheckBox("Show LP"); self.chk_lp.setChecked(True)
+        self.chk_hp = QCheckBox("Show HP"); self.chk_hp.setChecked(True)
+        self.chk_ps = QCheckBox("Show power sum  |H_LP|² + |H_HP|²")
+        self.chk_log = QCheckBox("Log frequency axis")
+        for w in (self.chk_lp, self.chk_hp, self.chk_ps, self.chk_log):
+            dl.addWidget(w)
+        lay.addWidget(grp3)
+        lay.addStretch()
+
+        btns = QWidget()
+        bl = QHBoxLayout(btns); bl.setContentsMargins(0, 0, 0, 0)
+        btn = QPushButton("⚡  Design LP / HP")
+        btn.clicked.connect(self._design)
+        self.btn_save = QPushButton("Save C…")
+        self.btn_save.setEnabled(False)
+        self.btn_save.clicked.connect(self._save)
+        bl.addWidget(btn, stretch=1); bl.addWidget(self.btn_save)
+        sl.addWidget(btns)
+
+        self.cb_mode.currentIndexChanged.connect(self._mode_changed)
+        self.cb_fmt.currentIndexChanged.connect(
+            lambda *_: self.chk_ef.setEnabled(self.cb_fmt.currentText().startswith("Q")))
+        self._mode_changed(0)
+
+    def _mode_changed(self, idx):
+        by_order = idx == 0
+        for w in (self.sp_fc, self.sp_n):
+            self._form.setRowVisible(w, by_order)
+        for w in (self.sp_fpass, self.sp_fstop):
+            self._form.setRowVisible(w, not by_order)
+
+    def _design(self):
+        fmt  = self.cb_fmt.currentText()
+        kind = _LPHP_KINDS[self.cb_kind.currentIndex()][1]
+        fs, att = self.sp_fs.value(), self.sp_att.value()
+        QGuiApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            if self.cb_mode.currentIndex() == 0:
+                n = self.sp_n.value()
+                if n % 2 == 0:
+                    n += 1
+                    self.sp_n.setValue(n)
+                d = AllpassLPHP(fs, self.sp_fc.value(), n, kind, att)
+            else:
+                d = AllpassLPHP.from_spec(fs, self.sp_fpass.value(), self.sp_fstop.value(),
+                                          att, kind)
+            ef   = self.chk_ef.isChecked() and fmt.startswith("Q")
+            res  = d.step_test(fmt, ef)
+            code = d.c_code(fmt, ef)
+        except Exception as e:
+            QGuiApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "Design error", str(e))
+            return
+        QGuiApplication.restoreOverrideCursor()
+        self._code = code
+        self.btn_save.setEnabled(True)
+        self.designed.emit(dict(design=d, fmt=fmt, ef=ef, res=res, code=code,
+                                show_lp=self.chk_lp.isChecked(),
+                                show_hp=self.chk_hp.isChecked(),
+                                show_ps=self.chk_ps.isChecked(),
+                                log_x=self.chk_log.isChecked()))
+
+    def _save(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Save C header", "lphp.h",
+                                              "C header (*.h);;All files (*)")
+        if path:
+            with open(path, "w") as fh:
+                fh.write(self._code)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
 # Right top — Plot panel
 # ═══════════════════════════════════════════════════════════════════════════
 
@@ -1005,8 +1018,6 @@ class PlotPanel(QWidget):
         ax_g = self.cv_gd.axs[0]
 
         is_hilbert     = isinstance(filt, Hilbert)
-        is_first_order = isinstance(filt, (FirstOrderLP, FirstOrderHP))
-        is_bs          = isinstance(filt, FirstOrderBS)
         is_qbs         = isinstance(filt, QuarterBandBS)
 
         if is_hilbert:
@@ -1020,23 +1031,6 @@ class PlotPanel(QWidget):
                 tf_hp = filt._hp.get_transfer_function()
                 pairs += [(tf_lp, "LP narrow (≈fs/8)", C_BRANCH_X),
                           (tf_hp, "HP wide (≈fs/4)", C_BRANCH_Y)]
-        elif is_bs:
-            tf = filt.get_transfer_function()
-            pairs = [(tf, "Combined (BS)", C_COMBINED)]
-            if show_branches:
-                tf_lp = filt._lp.get_transfer_function()
-                tf_hp = filt._hp.get_transfer_function()
-                pairs += [(tf_lp, "LP branch", C_BRANCH_X),
-                          (tf_hp, "HP branch", C_BRANCH_Y)]
-        elif is_first_order:
-            tf = filt.get_transfer_function()
-            pairs = [(tf, "Combined", C_COMBINED)]
-            if show_branches:
-                sections = [AllPassFirst(b) for b in filt.coefs]
-                a_tf = sections[0].get_transfer_function()
-                for s in sections[1:]:
-                    a_tf = FilterMult(a_tf, s.get_transfer_function())
-                pairs.append((a_tf, "Allpass A(z)", C_BRANCH_X))
         else:
             tf  = filt.get_transfer_function()
             pairs = [(tf, "Combined", C_COMBINED)]
@@ -1260,6 +1254,85 @@ class PlotPanel(QWidget):
             cv.fig.tight_layout(pad=1.8)
             cv.draw()
 
+    def plot_lphp(self, r):
+        """Plot an AllpassLPHP pair: LP/HP (ideal + quantised) and step responses."""
+        d, fmt, ef, res = r['design'], r['fmt'], r['ef'], r['res']
+        fs = d.fs
+        self._show_step(True)
+        self.cv_mag.clear(); self.cv_ph.clear(); self.cv_gd.clear()
+        ax_m, ax_p, ax_g = self.cv_mag.axs[0], self.cv_ph.axs[0], self.cv_gd.axs[0]
+        if r['log_x']:
+            f = np.geomspace(max(fs * 1e-6, d.f_c / 1000), fs / 2, 16384)
+        else:
+            f = np.linspace(0, fs / 2, 16384)
+        w = 2 * np.pi * f / fs
+
+        sets = [('float64', '', 2.0, '-')]
+        if fmt != 'float64':
+            sets.append((fmt, f" {fmt}", 1.2, '--'))
+        for cfmt, suffix, lw, ls in sets:
+            lp, hp = d.freq_response(f, cfmt)
+            for show, h, lbl, col in ((r['show_lp'], lp, "LP", C_BRANCH_X),
+                                      (r['show_hp'], hp, "HP", C_BRANCH_Y)):
+                if not show:
+                    continue
+                ph = np.unwrap(np.angle(h))
+                ax_m.plot(f, 20 * np.log10(np.abs(h) + 1e-12), color=col, lw=lw, ls=ls,
+                          label=lbl + suffix)
+                ax_p.plot(f, np.degrees(ph), color=col, lw=lw, ls=ls, label=lbl + suffix)
+                ax_g.plot(f, -np.gradient(ph, w), color=col, lw=lw, ls=ls, label=lbl + suffix)
+            if r['show_ps'] and not suffix:
+                ax_m.plot(f, 10 * np.log10(np.abs(lp) ** 2 + np.abs(hp) ** 2 + 1e-30),
+                          color=GREEN, lw=1.2, ls=':', label="|LP|²+|HP|²")
+        for ax in (ax_m, ax_p, ax_g):
+            ax.axvline(d.f_c, color=ACCENT, ls=':', lw=1.0, label=f"f_c {d.f_c:.4g} Hz")
+        for edge in (d.f_pass, d.f_stop):
+            ax_m.axvline(edge, color=MUTED, ls='--', lw=0.8)
+        ax_m.axhline(-d.attenuation_db, color=MUTED, ls='--', lw=0.8)
+
+        kname = "Elliptic" if d.kind == 'ellip' else "Butterworth"
+        title = f"{kname} LP/HP  N={d.order}  f_c={d.f_c:.4g} Hz  fs={fs:g} Hz"
+        for ax, ylabel in [(ax_m, "Magnitude [dB]"), (ax_p, "Phase [°]"),
+                           (ax_g, "Group delay [samples]")]:
+            ax.set_title(title, pad=6)
+            ax.set_xlabel("Frequency [Hz]")
+            ax.set_ylabel(ylabel)
+            if r['log_x']:
+                ax.set_xscale('log')
+            ax.set_xlim(f[0], f[-1])
+            ax.legend(fontsize=9)
+        ax_m.set_ylim(max(-200, -d.attenuation_db - 30), 5)
+
+        self.cv_step.clear()
+        ax_s, ax_e = self.cv_step.axs
+        t = np.arange(res['n']) / fs
+        unit = res['unit']
+        ax_s.plot(t, res['x'], color=MUTED, lw=1.0, ls='--', label="input step")
+        err_txt = []
+        for key, lbl, col in (('lp', "LP", C_BRANCH_X), ('hp', "HP", C_BRANCH_Y)):
+            ax_s.plot(t, res[key + '_ref'], color=col, lw=1.8, label=f"{lbl} ideal")
+            if fmt != 'float64':
+                ax_s.plot(t, res[key + '_impl'], color=col, lw=1.0, ls='--',
+                          label=f"{lbl} {fmt}{' + EF' if ef else ''}")
+            e = res[key + '_impl'] - res[key + '_ref']
+            ax_e.plot(t, e / (_dcb_lsb(fmt) if unit else 1.0), color=col, lw=1.0, label=lbl)
+            err_txt.append(f"{lbl} DC {res[key + '_dc_err']:+.3g} RMS {res[key + '_rms']:.3g}")
+        ax_s.set_title(f"{title}   — step of {res['x'][0]:g}", pad=6)
+        ax_s.set_ylabel("Output")
+        ax_s.legend(fontsize=9)
+        ax_e.axvspan(t[3 * res['n'] // 4], t[-1], color=MUTED, alpha=0.15)
+        ax_e.set_title(f"Implementation − ideal, last quarter{' [' + unit + ']' if unit else ''}:  "
+                       + "  ·  ".join(err_txt), pad=6, fontsize=10)
+        ax_e.set_ylabel(f"Error [{unit or 'abs'}]")
+        ax_e.set_xlabel("Time [s]")
+        ax_e.legend(fontsize=9)
+        for ax in (ax_s, ax_e):
+            ax.set_xlim(t[0], t[-1])
+
+        for cv in (self.cv_mag, self.cv_ph, self.cv_gd, self.cv_step):
+            cv.fig.tight_layout(pad=1.8)
+            cv.draw()
+
     def plot_dcblocker(self, r):
         """Plot a DC blocker: response (ideal + quantised) and step response."""
         d, fmt, ef, res, log_x = r['design'], r['fmt'], r['ef'], r['res'], r['log_x']
@@ -1363,8 +1436,6 @@ class CoefPanel(QWidget):
 
     def show_single(self, filt, fs):
         is_qbs         = isinstance(filt, QuarterBandBS)
-        is_bs1         = isinstance(filt, FirstOrderBS)
-        is_first_order = isinstance(filt, (FirstOrderLP, FirstOrderHP))
         is_hilbert     = isinstance(filt, Hilbert)
 
         if is_qbs:
@@ -1385,55 +1456,6 @@ class CoefPanel(QWidget):
             tf = filt.get_transfer_function()
             lines += ["# H_BS = H_LP(z\u00b2)  combined b/a:",
                       f"b = {self._arr(tf.b)}", f"a = {self._arr(tf.a)}"]
-        elif is_bs1:
-            # ── Band-stop ASCII TF ───────────────────────────────────
-            lines  = [f"FirstOrderBS   fs={fs:.1f} Hz", ""]
-            lines += ["H_BS(z) = H_LP(f_low) + H_HP(f_high)", ""]
-            for label, coefs in [("LP branch  [A_low(z)]", filt.coefs_low),
-                                  ("HP branch  [A_high(z)]", filt.coefs_high)]:
-                lines += [f"{label}:"]
-                for k, b in enumerate(coefs):
-                    bs  = f"{b:.8f}"
-                    lines += [f"  H{k}: ({bs} + z\u207b\u00b9) / (1 + {bs}\u00b7z\u207b\u00b9)"]
-                lines.append("")
-            lines += ["H_BS(z) = H_LP(z) + H_HP(z)    ← passes outside [f_low, f_high]", ""]
-            lines += ["# " + "\u2500" * 55]
-            lines += [f"b_low  = {self._arr(filt.coefs_low)}",
-                      f"b_high = {self._arr(filt.coefs_high)}", ""]
-            tf = filt.get_transfer_function()
-            lines += ["# Combined", f"b = {self._arr(tf.b)}", f"a = {self._arr(tf.a)}"]
-        elif is_first_order:
-            # ── ASCII TF (first-order allpass form) ──────────────────
-            ftype = type(filt).__name__
-            op    = "+" if isinstance(filt, FirstOrderLP) else "\u2212"
-            lines  = [f"{ftype}   sections={len(filt.coefs)}   fs={fs:.1f} Hz", ""]
-            lines += ["Allpass branch:  A(z) = \u220f H\u1d62(z)", ""]
-            for k, b in enumerate(filt.coefs):
-                bs  = f"{b:.8f}"
-                top = f"({bs} + z\u207b\u00b9)"
-                bot = f"(1 + {bs}\u00b7z\u207b\u00b9)"
-                lines += [f"  H{k}: {top}", f"       {bot}", ""]
-            lines += [f"Combined:  H(z) = [ 1 {op} A(z) ] / 2", ""]
-            lines += ["# " + "\u2500" * 55]
-            lines += [f"branch_coefs = {self._arr(filt.coefs)}", ""]
-            tf = filt.get_transfer_function()
-            lines += ["# Combined", f"b = {self._arr(tf.b)}", f"a = {self._arr(tf.a)}"]
-        elif isinstance(filt, (ButterworthFilter, DCBlocker)):
-            # ── Generic b/a display (Butterworth or DC Blocker) ──────
-            tf   = filt.get_transfer_function()
-            name = type(filt).__name__
-            if isinstance(filt, DCBlocker):
-                fc_hz = filt.f_c * fs
-                lines = [f"DCBlocker   r={filt.r:.8f}   fs={fs:.1f} Hz",
-                         f"Approx. f_c \u2248 {fc_hz:.2f} Hz", "",
-                         "H(z) = (1 \u2212 z\u207b\u00b9) / (1 \u2212 r\u00b7z\u207b\u00b9)", ""]
-            else:
-                lines = [f"Butterworth {filt.ftype}   order={filt._order}   "
-                         f"f_pass={filt.f_pass:.2f} Hz   fs={fs:.1f} Hz", ""]
-            lines += ["# " + "\u2500" * 55]
-            if isinstance(filt, DCBlocker):
-                lines += [f"r = {filt.r:.10f}", ""]
-            lines += [f"b = {self._arr(tf.b)}", f"a = {self._arr(tf.a)}"]
         else:
             # ── ASCII TF (polyphase, 2nd-order sections) ─────────────
             lines = [_ascii_tf(filt, fs=fs), ""]
@@ -1528,6 +1550,26 @@ class CoefPanel(QWidget):
         ]
         self.txt.setPlainText("\n".join(lines))
 
+    def show_lphp(self, r):
+        d, fmt, ef, res = r['design'], r['fmt'], r['ef'], r['res']
+        unit = res['unit']
+        s_lp, s_hp = d.stopband_db(fmt)
+        lines = d.describe(fmt, ef)
+        lines += ["",
+                  f"# {fmt}" + (f"  error feedback {'on' if ef else 'off'}"
+                                if fmt.startswith('Q') else ""),
+                  f"stopband with {fmt} coefficients:  LP {s_lp:.2f} dB   HP {s_hp:.2f} dB",
+                  f"step test ({res['n']} samples, last quarter):",
+                  f"  LP  DC vs ideal {res['lp_dc_err']:+.4g} {unit}   RMS {res['lp_rms']:.4g} {unit}",
+                  f"  HP  DC vs ideal {res['hp_dc_err']:+.4g} {unit}   RMS {res['hp_rms']:.4g} {unit}",
+                  ("" if res['settled'] else "  (not settled: the simulation is capped)"),
+                  "",
+                  "# " + "\u2500" * 55,
+                  "# C code (Save C… in the LP / HP tab)",
+                  "# " + "\u2500" * 55,
+                  r['code']]
+        self.txt.setPlainText("\n".join(lines))
+
     def show_dcblocker(self, r):
         d, fmt, ef, res = r['design'], r['fmt'], r['ef'], r['res']
         unit = res['unit']
@@ -1561,26 +1603,9 @@ class CoefPanel(QWidget):
             lines += [f"Stage {s.stage_idx}: {s.filter_type}  "
                       f"{s.input_fs:.1f} \u2192 {s.output_fs:.1f} Hz  "
                       f"f_pass={s.f_pass:.2f} Hz", ""]
-            # ASCII TF
-            if s._is_first_order:
-                op = "+" if s.filter_type == "LP1" else "\u2212"
-                for k, b in enumerate(s.coefs):
-                    bs = f"{b:.8f}"
-                    lines.append(
-                        f"  H{k}: ({bs} + z\u207b\u00b9) / (1 + {bs}\u00b7z\u207b\u00b9)"
-                    )
-                lines += [f"  Combined: [ 1 {op} A(z) ] / 2", ""]
-            else:
-                lines.append(_ascii_tf(s._filter, fs=s.input_fs))
-                lines.append("")
-            # Raw coefficients
-            if s._is_first_order:
-                lines += [f"  b_{s.stage_idx} = {self._arr(s.coefs)}"]
-            else:
-                lines += [
-                    f"  branch_x_{s.stage_idx} = {self._arr(s.branch_x_coefs)}",
-                    f"  branch_y_{s.stage_idx} = {self._arr(s.branch_y_coefs)}",
-                ]
+            lines += [_ascii_tf(s._filter, fs=s.input_fs), "",
+                      f"  branch_x_{s.stage_idx} = {self._arr(s.branch_x_coefs)}",
+                      f"  branch_y_{s.stage_idx} = {self._arr(s.branch_y_coefs)}"]
             lines += [f"  b_{s.stage_idx} = {self._arr(tf.b)}",
                       f"  a_{s.stage_idx} = {self._arr(tf.a)}",
                       sep, ""]
@@ -1606,24 +1631,24 @@ class MainWindow(QMainWindow):
         self.left_tabs = QTabWidget()
 
         self.single_panel    = SingleFilterPanel()
-        self.scalar_panel    = ScalarFiltersPanel()
         self.chain_panel     = ChainPanel()
         self.crossover_panel = CrossoverPanel()
         self.explorer_panel  = AllpassExplorerPanel()
         self.dcb_panel       = DCBlockerPanel()
+        self.lphp_panel      = LPHPPanel()
         self.left_tabs.addTab(self.single_panel,    "Half-Band")
-        # self.left_tabs.addTab(self.scalar_panel, "1st-Order")  # WIP — hidden
         self.left_tabs.addTab(self.chain_panel,     "Decimator Chain")
         self.left_tabs.addTab(self.crossover_panel, "Crossover")
         self.left_tabs.addTab(self.explorer_panel,  "AP Explorer")
+        self.left_tabs.addTab(self.lphp_panel,      "LP / HP")
         self.left_tabs.addTab(self.dcb_panel,       "DC Blocker")
 
         self.single_panel.designed.connect(self._on_single)
-        # self.scalar_panel.designed.connect(self._on_scalar)   # WIP — hidden
         self.chain_panel.designed.connect(self._on_chain)
         self.crossover_panel.designed.connect(self._on_crossover)
         self.explorer_panel.designed.connect(self._on_explorer)
         self.dcb_panel.designed.connect(self._on_dcblocker)
+        self.lphp_panel.designed.connect(self._on_lphp)
 
         # ── right area ────────────────────────────────────────────────────
         self.plot_panel = PlotPanel()
@@ -1639,7 +1664,7 @@ class MainWindow(QMainWindow):
 
         # ── left panel: title label + tabs ────────────────────────────────
         left_container = QWidget()
-        left_container.setMinimumWidth(480)   # fits all five tab labels; resizable
+        left_container.setMinimumWidth(540)   # fits all six tab labels; resizable
         lc_lay = QVBoxLayout(left_container)
         lc_lay.setContentsMargins(0, 0, 0, 0)
         lc_lay.setSpacing(2)
@@ -1676,26 +1701,6 @@ class MainWindow(QMainWindow):
                    f"Y={np.round(filt.branch_y_coefs, 6).tolist()}")
         self.status.showMessage(msg)
 
-    def _on_scalar(self, filt, fs):
-        """Handler for 1st-Order tab: any filter with get_transfer_function()."""
-        show_br = self.scalar_panel.chk_branches.isChecked()
-        self.plot_panel.plot_single(filt, fs, show_branches=show_br)
-        self.coef_panel.show_single(filt, fs)
-        name = type(filt).__name__
-        if isinstance(filt, FirstOrderBS):
-            msg = (f"{name}  fs={fs:.0f} Hz  "
-                   f"b_low={np.round(filt.coefs_low, 6).tolist()}  "
-                   f"b_high={np.round(filt.coefs_high, 6).tolist()}")
-        elif isinstance(filt, DCBlocker):
-            msg = f"DCBlocker  r={filt.r:.8f}  fs={fs:.0f} Hz"
-        elif isinstance(filt, ButterworthFilter):
-            msg = (f"{name} {filt.ftype}  order={filt._order}  "
-                   f"f_pass={filt.f_pass:.1f} Hz  fs={fs:.0f} Hz")
-        else:
-            msg = (f"{name}  fs={fs:.0f} Hz  "
-                   f"b={np.round(filt.coefs, 6).tolist()}")
-        self.status.showMessage(msg)
-
     def _on_chain(self, chain):
         self.plot_panel.plot_chain(chain)
         self.coef_panel.show_chain(chain)
@@ -1719,6 +1724,17 @@ class MainWindow(QMainWindow):
             f"Butterworth crossover  fc={pair.f_c:.1f} Hz  N={pair.order}  "
             f"A0: {len(pair.branch0)} section(s)  A1: {len(pair.branch1)} section(s)"
         )
+
+    def _on_lphp(self, r):
+        self.plot_panel.plot_lphp(r)
+        self.coef_panel.show_lphp(r)
+        d, res = r['design'], r['res']
+        unit = res['unit']
+        ef = f"  EF {'on' if r['ef'] else 'off'}" if r['fmt'].startswith('Q') else ""
+        self.status.showMessage(
+            f"LP/HP {d.kind}  N={d.order}  f_c={d.f_c:.4g} Hz  fs={d.fs:g} Hz  "
+            f"edges {d.f_pass:.4g}/{d.f_stop:.4g} Hz  {d.multiplies} mult  "
+            f"{r['fmt']}{ef}  HP DC {res['hp_dc_err']:+.3g} {unit}")
 
     def _on_dcblocker(self, r):
         self.plot_panel.plot_dcblocker(r)

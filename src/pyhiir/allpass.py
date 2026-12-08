@@ -174,198 +174,12 @@ class AllPassFirst:
         return lfilter(self._b, self._a, x)
 
 
-def _build_first_order_chain(b_coefs):
-    """Return a list of AllPassFirst sections for the given coefficient array."""
-    return [AllPassFirst(b) for b in b_coefs]
-
-
 def _chain_tf(sections):
     """Multiply transfer functions of a list of sections."""
     tf = Filter([1.0], [1.0])
     for s in sections:
         tf = FilterMult(tf, s.get_transfer_function())
     return tf
-
-
-class FirstOrderLP:
-    """
-    Single-rate low-pass filter built from first-order allpass sections.
-
-    H_LP(z) = [1 + A(z)] / 2
-
-    where  A(z) = ∏ (b_i + z⁻¹) / (1 + b_i·z⁻¹)
-
-    This is a power-complementary LP/HP pair with a single allpass branch
-    (no polyphase decomposition, no decimation).
-
-    The cutoff is controlled by the coefficients; use
-    :func:`pyhiir.design.first_order` to compute them from Hz.
-
-    Args:
-        b_coefs: Array of allpass coefficients (one per section).
-    """
-
-    def __init__(self, b_coefs):
-        b_coefs = np.asarray(b_coefs, dtype=float)
-        self.coefs = b_coefs
-        self.branch_coefs = b_coefs          # single branch, no X/Y split
-        self._sections = _build_first_order_chain(b_coefs)
-
-    def get_transfer_function(self):
-        A = _chain_tf(self._sections)
-        one = Filter([1.0], [1.0])
-        out = FilterAdd(one, A)              # 1 + A(z)
-        return Filter(out.b, [2.0 * x for x in out.a])   # / 2
-
-    def apply(self, x):
-        tf = self.get_transfer_function()
-        return lfilter(tf.b, tf.a, x)
-
-    def info(self, fs=None):
-        tf = self.get_transfer_function()
-        print(f"\n{'='*58}")
-        print(f"  FirstOrderLP   sections={len(self.coefs)}")
-        if fs:
-            print(f"  fs = {fs:.1f} Hz   (single-rate, no decimation)")
-        print(f"{'='*58}")
-        print(f"  Allpass branch coefs:")
-        for k, b in enumerate(self.coefs):
-            print(f"    [{k}]  b = {b:.12f}")
-        print(f"  Transfer function b: {np.array2string(np.asarray(tf.b), precision=8)}")
-        print(f"  Transfer function a: {np.array2string(np.asarray(tf.a), precision=8)}")
-
-    def plot(self, fs=1.0, n_points=8192, title=None):
-        title = title or f"FirstOrderLP  (sections={len(self.coefs)})"
-        _plot_first_order(self, fs, n_points, title)
-
-
-class FirstOrderHP:
-    """
-    Single-rate high-pass filter built from first-order allpass sections.
-
-    H_HP(z) = [1 - A(z)] / 2
-
-    Power-complementary partner of :class:`FirstOrderLP`.
-
-    Args:
-        b_coefs: Array of allpass coefficients (one per section).
-    """
-
-    def __init__(self, b_coefs):
-        b_coefs = np.asarray(b_coefs, dtype=float)
-        self.coefs = b_coefs
-        self.branch_coefs = b_coefs
-        self._sections = _build_first_order_chain(b_coefs)
-
-    def get_transfer_function(self):
-        A = _chain_tf(self._sections)
-        one = Filter([1.0], [1.0])
-        out = FilterSub(one, A)              # 1 - A(z)
-        return Filter(out.b, [2.0 * x for x in out.a])   # / 2
-
-    def apply(self, x):
-        tf = self.get_transfer_function()
-        return lfilter(tf.b, tf.a, x)
-
-    def info(self, fs=None):
-        tf = self.get_transfer_function()
-        print(f"\n{'='*58}")
-        print(f"  FirstOrderHP   sections={len(self.coefs)}")
-        if fs:
-            print(f"  fs = {fs:.1f} Hz   (single-rate, no decimation)")
-        print(f"{'='*58}")
-        print(f"  Allpass branch coefs:")
-        for k, b in enumerate(self.coefs):
-            print(f"    [{k}]  b = {b:.12f}")
-        print(f"  Transfer function b: {np.array2string(np.asarray(tf.b), precision=8)}")
-        print(f"  Transfer function a: {np.array2string(np.asarray(tf.a), precision=8)}")
-
-    def plot(self, fs=1.0, n_points=8192, title=None):
-        title = title or f"FirstOrderHP  (sections={len(self.coefs)})"
-        _plot_first_order(self, fs, n_points, title)
-
-
-def _plot_first_order(filt, fs, n_points, title):
-    """Plot magnitude + phase for a FirstOrderLP or FirstOrderHP."""
-    fig, (ax_m, ax_p) = plt.subplots(2, 1, figsize=(10, 6), sharex=True)
-    fig.suptitle(title, fontsize=13, fontweight='bold')
-    tf = filt.get_transfer_function()
-    freqs, h = _freqz(tf.b, tf.a, fs, n_points)
-    ax_m.plot(freqs, _mag_db(h), color='steelblue', lw=2.0, label='LP/HP')
-    ax_p.plot(freqs, np.degrees(np.unwrap(np.angle(h))), color='steelblue', lw=2.0)
-    ax_m.set_ylabel("Magnitude [dB]"); ax_m.set_ylim(-80, 5); ax_m.grid(True, alpha=0.3)
-    ax_p.set_ylabel("Phase [°]"); ax_p.set_xlabel("Frequency [Hz]"); ax_p.grid(True, alpha=0.3)
-    plt.tight_layout(); plt.show()
-    return fig
-
-
-class FirstOrderBS:
-    """
-    Single-rate band-stop (block-band) filter from first-order allpass sections.
-
-    H_BS(z) = H_LP(f_low) + H_HP(f_high)
-            = [1 + A_low(z)] / 2  +  [1 − A_high(z)] / 2
-            = 1  +  [A_low(z) − A_high(z)] / 2
-
-    where:
-        A_low(z)  = ∏ (b_i + z⁻¹) / (1 + b_i·z⁻¹)  tuned to f_low
-        A_high(z) = ∏ (b_j + z⁻¹) / (1 + b_j·z⁻¹)  tuned to f_high
-
-    This passes all frequencies below f_low and above f_high, and
-    attenuates the band [f_low, f_high].  The depth and selectivity
-    depend on the number of sections and how far apart f_low and f_high are.
-
-    Note: DC gain = 1.0,  Nyquist gain = 1.0.
-
-    Args:
-        b_low:  Allpass coefficients for the LP branch (from :func:`first_order`
-                called with f_pass = f_low).
-        b_high: Allpass coefficients for the HP branch (from :func:`first_order`
-                called with f_pass = f_high).
-
-    Example::
-
-        from pyhiir.design import first_order
-        from pyhiir.allpass import FirstOrderBS
-
-        # Block the quarter-band [fs/8, fs/4] = [187, 375] Hz at fs=1500
-        b_low  = first_order(fs=1500, f_pass=187, n=3)
-        b_high = first_order(fs=1500, f_pass=375, n=3)
-        bs = FirstOrderBS(b_low, b_high)
-    """
-
-    def __init__(self, b_low, b_high):
-        b_low  = np.asarray(b_low,  dtype=float)
-        b_high = np.asarray(b_high, dtype=float)
-        self.coefs_low  = b_low
-        self.coefs_high = b_high
-        # coefs: concatenated for compatibility with status bar / show_single
-        self.coefs      = np.concatenate([b_low, b_high])
-        self._lp = FirstOrderLP(b_low)
-        self._hp = FirstOrderHP(b_high)
-
-    def get_transfer_function(self):
-        """H_BS(z) = H_LP(z) + H_HP(z)."""
-        tf_lp = self._lp.get_transfer_function()
-        tf_hp = self._hp.get_transfer_function()
-        return FilterAdd(Filter(tf_lp.b, tf_lp.a),
-                         Filter(tf_hp.b, tf_hp.a))
-
-    def apply(self, x):
-        tf = self.get_transfer_function()
-        return lfilter(tf.b, tf.a, x)
-
-    def info(self, fs=None):
-        tf = self.get_transfer_function()
-        print(f"\n{'='*58}")
-        print(f"  FirstOrderBS   LP sections={len(self.coefs_low)}  HP sections={len(self.coefs_high)}")
-        if fs:
-            print(f"  fs = {fs:.1f} Hz   (single-rate, no decimation)")
-        print(f"{'='*58}")
-        print(f"  LP branch coefs (f_low):  {self.coefs_low}")
-        print(f"  HP branch coefs (f_high): {self.coefs_high}")
-        print(f"  b = {np.array2string(np.asarray(tf.b), precision=8)}")
-        print(f"  a = {np.array2string(np.asarray(tf.a), precision=8)}")
 
 
 # ---------------------------------------------------------------------------
@@ -376,7 +190,7 @@ class ButterworthFilter:
     """
     Classical Butterworth LP or HP filter via bilinear transform (scipy).
 
-    Not allpass-based; included for comparison in the 1st-order filter tab.
+    Not allpass-based; for the allpass form see :class:`pyhiir.lphp.AllpassLPHP`.
 
     Args:
         b, a:   Numerator / denominator coefficients (from scipy.signal.butter).

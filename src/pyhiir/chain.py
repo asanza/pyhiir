@@ -17,8 +17,8 @@ import numpy as np
 import matplotlib.pyplot as plt
 from scipy.signal import freqz, lfilter
 
-from .allpass import LowPass, HighPass, FirstOrderLP, FirstOrderHP, _mag_db, _freqz
-from .design import halfband, first_order
+from .allpass import LowPass, HighPass, _mag_db, _freqz
+from .design import halfband
 
 
 # ---------------------------------------------------------------------------
@@ -36,23 +36,18 @@ class StageSpec:
         self.f_pass      = f_pass
         self.coefs       = coefs
         self._filter     = filt
-        self._is_first_order = False
         self._decimates  = (ftype != 'BS')
 
     # --- branch coefficient access ---
 
     @property
     def branch_x_coefs(self):
-        """Branch X coefficients (even-indexed for polyphase, all for 1st-order)."""
-        if self._is_first_order:
-            return self.coefs           # single branch
+        """Branch X coefficients (even-indexed)."""
         return self.coefs[0::2]
 
     @property
     def branch_y_coefs(self):
-        """Branch Y coefficients (odd-indexed for polyphase, empty for 1st-order)."""
-        if self._is_first_order:
-            return np.array([])         # no Y branch
+        """Branch Y coefficients (odd-indexed)."""
         return self.coefs[1::2]
 
     # --- transfer function ---
@@ -183,48 +178,6 @@ class DecimatorChain:
         filt  = LowPass(coefs)
         self.stages.append(StageSpec(len(self.stages), 'LP', fs, f_pass, coefs, filt))
         return self  # chainable
-
-    def add_lp1(self, f_pass, n=1):
-        """
-        Append a **first-order allpass** low-pass decimation stage.
-
-        Uses H_LP(z) = [1 + A(z)] / 2  where A(z) = ∏(bᵢ+z⁻¹)/(1+bᵢz⁻¹),
-        then downsamples by 2.
-
-        Unlike :meth:`add_lp` (which runs the polyphase branches at fs/2),
-        this filter runs at the *full* input rate and is thus less efficient
-        but simpler — each coefficient is a scalar real number.
-
-        f_pass is the −3 dB frequency for n=1, or the optimised stopband
-        edge for n>1  (see :func:`pyhiir.design.first_order`).
-
-        Args:
-            f_pass: Target passband/−3 dB frequency [Hz].
-            n:      Number of first-order allpass sections (1 = one coefficient).
-        """
-        fs    = self._current_input_fs()
-        coefs = first_order(fs, f_pass, n=n)
-        filt  = FirstOrderLP(coefs)
-        self.stages.append(StageSpec(len(self.stages), 'LP1', fs, f_pass, coefs, filt))
-        return self
-
-    def add_hp1(self, f_pass, n=1):
-        """
-        Append a **first-order allpass** high-pass decimation stage.
-
-        Uses H_HP(z) = [1 − A(z)] / 2, then downsamples by 2.
-
-        Power-complementary partner of :meth:`add_lp1`.
-
-        Args:
-            f_pass: Target passband/−3 dB frequency [Hz].
-            n:      Number of first-order allpass sections.
-        """
-        fs    = self._current_input_fs()
-        coefs = first_order(fs, f_pass, n=n)
-        filt  = FirstOrderHP(coefs)
-        self.stages.append(StageSpec(len(self.stages), 'HP1', fs, f_pass, coefs, filt))
-        return self
 
     def add_quarterband_bs(self, order=None, attenuation_db=60.0):
         """

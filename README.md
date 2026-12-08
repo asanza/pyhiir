@@ -97,6 +97,33 @@ a cascade, or `Ax` alone, and inspect the magnitude, phase and group delay.
 
 ![Allpass explorer, group delay view](https://raw.githubusercontent.com/asanza/pyhiir/main/doc/ui_explorer.png)
 
+### LP / HP
+
+A low-pass and a high-pass at **any cutoff**, from the same two allpass
+branches:
+
+    H_LP = (A0 + A1) / 2      H_HP = (A0 − A1) / 2      |H_LP|² + |H_HP|² = 1
+
+Odd-order **Butterworth** and **elliptic** filters split exactly into two
+real allpass branches. You get both outputs for about N multiplies (a biquad
+cascade needs about 2.5·N), and |H| ≤ 1 holds whatever the coefficients are
+rounded to.
+
+Because the pair is power complementary, the LP passband ripple fixes the HP
+stopband attenuation. The elliptic design is therefore *symmetric*: you give
+one attenuation and both outputs reach it, and the passband ripple follows
+from it. At f_c = fs/4 it is exactly the half-band filter.
+
+Design by **order + f_c** (−3 dB of both outputs), or by **band edges**
+(f_pass, f_stop, attenuation), which picks the lowest odd order. The number
+formats, error feedback, step-response check and **Save C…** work as in the
+DC Blocker tab below. The generated `lphp_process(&s, x, &lp, &hp)` returns
+both outputs.
+
+![Elliptic LP/HP pair, N=5, 1 kHz at 48 kHz, 70 dB](https://raw.githubusercontent.com/asanza/pyhiir/main/doc/ui_lphp.png)
+
+![Butterworth N=5 at 20 Hz in Q31: step responses and fixed-point error](https://raw.githubusercontent.com/asanza/pyhiir/main/doc/ui_lphp_step.png)
+
 ### DC Blocker
 
 Design a DC-removal filter for sensor, biomedical or grid-measurement
@@ -139,6 +166,19 @@ bit for bit.
 ![Shift-only blocker in Q15 without error feedback: stuck in a 255 LSB dead band](https://raw.githubusercontent.com/asanza/pyhiir/main/doc/ui_dcblocker_step.png)
 
 ## Library Usage Examples
+
+### LP / HP pair
+
+```python
+from pyhiir.lphp import AllpassLPHP
+
+f = AllpassLPHP(fs=48000, f_c=1000, order=5, kind='ellip', attenuation_db=70)
+g = AllpassLPHP.from_spec(fs=48000, f_pass=900, f_stop=1100,
+                          attenuation_db=70, kind='ellip')   # lowest odd order
+lp, hp = f.simulate(x, fmt='Q31', ef=True)                   # bit-exact model of the C code
+with open('lphp.h', 'w') as fh:
+    fh.write(f.c_code(fmt='Q31'))
+```
 
 ### DC Blocker
 
