@@ -740,44 +740,75 @@ class QuarterBandBS:
 
 class CrossoverPair:
     """
-    Power-complementary LP/HP crossover at an arbitrary frequency f_c.
+    Doubly-complementary LP/HP crossover built from two allpass branches.
 
-    H_LP(z) = [1 + A(z)] / 2
-    H_HP(z) = [1 − A(z)] / 2
+        H_LP(z) = [A0(z) + A1(z)] / 2
+        H_HP(z) = [A0(z) − A1(z)] / 2
 
-    where A(z) = ∏ (b_i + z⁻¹)/(1 + b_i·z⁻¹)  is a 1st-order allpass chain.
+    |H_LP|² + |H_HP|² = 1 at every frequency, and H_LP + H_HP = A0(z) is
+    allpass, so the two bands sum back to a flat magnitude response.
 
-    |H_LP|² + |H_HP|² = 1  everywhere (exact, structural identity).
-    Both outputs are at −3 dB exactly at f_c.
+    Each branch is a list of allpass sections, given by their denominator
+    coefficients after the leading 1:
 
-    Use :func:`pyhiir.design.crossover` to compute the coefficients.
+        (c1,)     →  (c1 + z⁻¹) / (1 + c1·z⁻¹)
+        (c1, c2)  →  (c2 + c1·z⁻¹ + z⁻²) / (1 + c1·z⁻¹ + c2·z⁻²)
+
+    Use :func:`pyhiir.design.crossover` to design the branches.
 
     Args:
-        coefs: 1st-order allpass coefficients.
-        f_c:   Crossover frequency [Hz]  (informational; does not affect filter).
+        branch0: sections of A0(z).
+        branch1: sections of A1(z)  (may be empty: A1 = 1).
+        f_c:     Crossover frequency [Hz]  (informational; does not affect filter).
     """
 
-    def __init__(self, coefs, f_c=None):
-        coefs = np.asarray(coefs, dtype=float)
-        self.coefs    = coefs
-        self.f_c      = f_c
-        self._lp      = FirstOrderLP(coefs)
-        self._hp      = FirstOrderHP(coefs)
-        self._sections = _build_first_order_chain(coefs)
+    def __init__(self, branch0, branch1, f_c=None):
+        self.branch0 = [tuple(float(c) for c in sec) for sec in branch0]
+        self.branch1 = [tuple(float(c) for c in sec) for sec in branch1]
+        self.f_c     = f_c
+
+    @property
+    def order(self):
+        """Total filter order (number of poles)."""
+        return sum(len(sec) for sec in self.branch0 + self.branch1)
+
+    @staticmethod
+    def _section(sec):
+        den = [1.0, *sec]
+        return AllPass(den[::-1], den)
+
+    def get_branch_tfs(self):
+        """Return (A0, A1) as Filter objects."""
+        return (_chain_tf([self._section(s) for s in self.branch0]),
+                _chain_tf([self._section(s) for s in self.branch1]))
 
     def get_transfer_functions(self):
         """Return (lp_tf, hp_tf) as Filter objects."""
-        return self._lp.get_transfer_function(), self._hp.get_transfer_function()
+        a0, a1 = self.get_branch_tfs()
+        lp, hp = FilterAdd(a0, a1), FilterSub(a0, a1)
+        return (Filter(lp.b, [2.0 * v for v in lp.a]),
+                Filter(hp.b, [2.0 * v for v in hp.a]))
 
-    def get_allpass_tf(self):
-        """Return the shared allpass branch A(z)."""
-        return _chain_tf(self._sections)
+    def _branch_out(self, branch, x):
+        # Filter section by section: better conditioned than the expanded
+        # polynomial for high orders / very low crossover frequencies.
+        y = np.asarray(x, dtype=float)
+        for sec in branch:
+            ap = self._section(sec)
+            y = lfilter(ap.b, ap.a, y)
+        return y
+
+    def apply(self, x):
+        """Return (lp, hp) outputs for input signal x."""
+        y0 = self._branch_out(self.branch0, x)
+        y1 = self._branch_out(self.branch1, x)
+        return (y0 + y1) / 2.0, (y0 - y1) / 2.0
 
     def apply_lp(self, x):
-        return self._lp.apply(x)
+        return self.apply(x)[0]
 
     def apply_hp(self, x):
-        return self._hp.apply(x)
+        return self.apply(x)[1]
 
 
 # ---------------------------------------------------------------------------
@@ -942,7 +973,9 @@ def ascii_tf(filt, fs=None, prec=8):
     ftype = type(filt).__name__
     hdr   = f"{ftype}   order={len(filt.coefs)}"
     if fs is not None:
-        hdr += f"   fs={fs:.1f} Hz → {fs/2:.1f} Hz"
+        hdr += f"   fs={fs:.1f} Hz"
+        if type(filt) in (LowPass, HighPass):   # half-band decimator: ÷2
+            hdr += f" → {fs/2:.1f} Hz"
     lines += [hdr, ""]
 
     is_hilbert = isinstance(filt, Hilbert)
