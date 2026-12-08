@@ -1273,7 +1273,7 @@ class MainWindow(QMainWindow):
 
         # ── left panel: title label + tabs ────────────────────────────────
         left_container = QWidget()
-        left_container.setFixedWidth(340)
+        left_container.setMinimumWidth(400)   # fits all four tab labels; resizable
         lc_lay = QVBoxLayout(left_container)
         lc_lay.setContentsMargins(0, 0, 0, 0)
         lc_lay.setSpacing(2)
@@ -1306,8 +1306,8 @@ class MainWindow(QMainWindow):
         else:
             msg = (f"{type(filt).__name__}  fs={fs:.0f} Hz  "
                    f"order={len(filt.coefs)}  "
-                   f"X={list(np.round(filt.branch_x_coefs, 6))}  "
-                   f"Y={list(np.round(filt.branch_y_coefs, 6))}")
+                   f"X={np.round(filt.branch_x_coefs, 6).tolist()}  "
+                   f"Y={np.round(filt.branch_y_coefs, 6).tolist()}")
         self.status.showMessage(msg)
 
     def _on_scalar(self, filt, fs):
@@ -1318,8 +1318,8 @@ class MainWindow(QMainWindow):
         name = type(filt).__name__
         if isinstance(filt, FirstOrderBS):
             msg = (f"{name}  fs={fs:.0f} Hz  "
-                   f"b_low={list(np.round(filt.coefs_low,6))}  "
-                   f"b_high={list(np.round(filt.coefs_high,6))}")
+                   f"b_low={np.round(filt.coefs_low, 6).tolist()}  "
+                   f"b_high={np.round(filt.coefs_high, 6).tolist()}")
         elif isinstance(filt, DCBlocker):
             msg = f"DCBlocker  r={filt.r:.8f}  fs={fs:.0f} Hz"
         elif isinstance(filt, ButterworthFilter):
@@ -1327,7 +1327,7 @@ class MainWindow(QMainWindow):
                    f"f_pass={filt.f_pass:.1f} Hz  fs={fs:.0f} Hz")
         else:
             msg = (f"{name}  fs={fs:.0f} Hz  "
-                   f"b={list(np.round(filt.coefs,6))}")
+                   f"b={np.round(filt.coefs, 6).tolist()}")
         self.status.showMessage(msg)
 
     def _on_chain(self, chain):
@@ -1335,7 +1335,7 @@ class MainWindow(QMainWindow):
         self.coef_panel.show_chain(chain)
         self.status.showMessage(
             f"Chain: {chain.fs:.0f}→{chain.output_fs:.0f} Hz  "
-            f"×{2**len(chain.stages)} decimation  "
+            f"×{chain.fs / chain.output_fs:g} decimation  "
             f"{len(chain.stages)} stage(s)"
         )
 
@@ -1351,7 +1351,7 @@ class MainWindow(QMainWindow):
         self.coef_panel.show_crossover(pair, fs)
         self.status.showMessage(
             f"Crossover  fc={pair.f_c:.1f} Hz  N={len(pair.coefs)}  "
-            f"coefs={list(np.round(pair.coefs, 6))}"
+            f"coefs={np.round(pair.coefs, 6).tolist()}"
         )
 
     def _on_explorer(self, branches, fs):
