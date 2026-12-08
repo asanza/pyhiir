@@ -279,97 +279,72 @@ def dc_blocker(fs, f_c):
 
 def crossover(fs, f_c, n=1):
     """
-    Design a 1st-order allpass chain for a power-complementary crossover at f_c.
+    Design a Butterworth crossover (LP/HP pair) as two allpass branches.
 
-    The crossover frequency is *pinned*: arg(A(e^{j·2π·f_c/fs})) = −π/2,
-    which guarantees |H_LP(f_c)| = |H_HP(f_c)| = 1/√2  (exact −3 dB) for both.
+    An odd-order Butterworth low-pass can be written as the sum of two allpass
+    filters, which gives a doubly-complementary LP/HP pair:
 
-    H_LP(z) = [1 + A(z)] / 2
-    H_HP(z) = [1 − A(z)] / 2
-    |H_LP|² + |H_HP|² = 1  everywhere (structural identity).
+        H_LP(z) = [A0(z) + A1(z)] / 2
+        H_HP(z) = [A0(z) − A1(z)] / 2
 
-    For n=1: closed-form solution  b = −cos(ωc)/(1 + sin(ωc)).
-    For n>1: SLSQP with equality constraint on total phase; objective minimises
-             maximum stopband attenuation.
+    - both outputs are exactly −3 dB at f_c,
+    - |H_LP|² + |H_HP|² = 1 at every frequency (power complementary),
+    - H_LP + H_HP = A0(z) is allpass, so the bands sum back to a flat
+      magnitude response,
+    - the slopes are 6·n dB/octave (n=1, 3, 5, …).
+
+    The digital Butterworth poles (bilinear transform) are assigned
+    alternately to A0 and A1 around the pole circle, starting with the
+    real pole in A0.
 
     Args:
         fs:   Sample rate [Hz].
-        f_c:  Crossover frequency [Hz] — exact −3 dB point for both LP and HP.
-        n:    Number of 1st-order allpass sections (controls transition steepness).
+        f_c:  Crossover frequency [Hz] (−3 dB point of both outputs).
+        n:    Filter order; must be odd (1, 3, 5, …).
 
     Returns:
-        coefs: np.ndarray, shape (n,)  — allpass coefficients, sorted descending.
+        (branch0, branch1): two lists of allpass sections.  Each section is a
+        tuple of denominator coefficients after the leading 1:
+
+            (c1,)     →  (c1 + z⁻¹) / (1 + c1·z⁻¹)
+            (c1, c2)  →  (c2 + c1·z⁻¹ + z⁻²) / (1 + c1·z⁻¹ + c2·z⁻²)
 
     Example::
 
         from pyhiir.design import crossover
         from pyhiir.allpass import CrossoverPair
 
-        coefs = crossover(fs=1500, f_c=375, n=3)
-        pair  = CrossoverPair(coefs, f_c=375)
+        b0, b1 = crossover(fs=48000, f_c=2000, n=3)
+        pair   = CrossoverPair(b0, b1, f_c=2000)
     """
+    from scipy.signal import butter
+
     if not (0.0 < f_c < fs / 2.0):
         raise ValueError(
             f"f_c must be in (0, fs/2) = (0, {fs/2:.2f}), got f_c={f_c:.4f} Hz"
         )
+    n = int(n)
+    if n < 1 or n % 2 == 0:
+        raise ValueError(
+            f"crossover order n must be odd (1, 3, 5, …), got n={n}. "
+            "Even-order Butterworth filters cannot be split into two allpass branches."
+        )
 
-    omega_c = 2.0 * np.pi * f_c / fs
+    _, poles, _ = butter(n, f_c, fs=fs, output='zpk')
+    poles = poles[np.imag(poles) >= -1e-12]      # one pole per conjugate pair
+    # Order the poles along the Butterworth pole circle, starting at the real
+    # pole: the distance from the real pole grows monotonically along the arc.
+    real_pole = poles[np.argmin(np.abs(np.imag(poles)))]
+    poles = poles[np.argsort(np.abs(poles - real_pole))]
 
-    if n == 1:
-        b = -np.cos(omega_c) / (1.0 + np.sin(omega_c))
-        return np.array([np.clip(b, -0.9999, 0.9999)])
+    def _section(p):
+        if abs(p.imag) < 1e-12:                  # real pole → 1st-order section
+            return (float(-p.real),)
+        return (float(-2.0 * p.real), float(abs(p) ** 2))
 
-    # ── n > 1: SLSQP with pinned-phase constraint ─────────────────────────
-    from scipy.optimize import minimize, brentq
-    from scipy.signal import freqz as _freqz2
-
-    z_c = np.exp(-1j * omega_c)
-    f_stop = fs / 2.0 - f_c
-    w_stop = 2.0 * np.pi * f_stop / fs
-    n_pts  = 256
-
-    def _a_phase(b_arr):
-        h = 1.0 + 0j
-        for b in b_arr:
-            h *= (b + z_c) / (1.0 + b * z_c)
-        return float(np.angle(h))
-
-    def _objective(b_arr):
-        num = np.array([1.0])
-        den = np.array([1.0])
-        for b in b_arr:
-            num = np.convolve(num, [b, 1.0])
-            den = np.convolve(den, [1.0, b])
-        lp_b = (num + den) / 2.0
-        w = np.linspace(w_stop, np.pi, n_pts, endpoint=True)
-        _, h = _freqz2(lp_b, den, worN=w)
-        return float(np.max(20.0 * np.log10(np.abs(h) + 1e-15)))
-
-    def _phase_constraint(b_arr):
-        return _a_phase(b_arr) + np.pi / 2.0  # = 0 when pinned
-
-    # Initial guess: n equal sections each contributing −π/(2n) at ωc
-    target_per = -np.pi / (2.0 * n)
-
-    def _phase_err(b):
-        h = (b + z_c) / (1.0 + b * z_c)
-        return float(np.angle(h)) - target_per
-
-    try:
-        b_init = brentq(_phase_err, -0.9999, 0.9999)
-    except ValueError:
-        b_init = -np.cos(omega_c) / (1.0 + np.sin(omega_c))
-
-    x0     = np.full(n, b_init)
-    bounds = [(-0.9999, 0.9999)] * n
-    constr = [{'type': 'eq', 'fun': _phase_constraint}]
-
-    res = minimize(
-        _objective, x0, method='SLSQP', bounds=bounds, constraints=constr,
-        options={'ftol': 1e-12, 'maxiter': 2000},
-    )
-
-    return np.sort(np.clip(res.x, -0.9999, 0.9999))[::-1]
+    branch0 = [_section(p) for p in poles[0::2]]
+    branch1 = [_section(p) for p in poles[1::2]]
+    return branch0, branch1
 
 
 def quarterband_bs(fs, order=None, attenuation_db=60.0, tbw=0.1):

@@ -65,17 +65,27 @@ the Coefficients panel lists every stage.
 
 ### Crossover
 
-Design a power-complementary low-pass / high-pass pair at an arbitrary
-crossover frequency `f_c`, built from a chain of N first-order allpass
-sections `A(z)`:
+Design a Butterworth low-pass / high-pass crossover of odd order N (slopes of
+6·N dB/octave) at any frequency `f_c`. It is built from two allpass branches
+`A0(z)` and `A1(z)` (first- and second-order sections):
 
-- `H_LP = (1 + A) / 2`, `H_HP = (1 − A) / 2`
-- both outputs are exactly −3 dB at `f_c`, and `|H_LP|² + |H_HP|² = 1` at every
-  frequency.
+- `H_LP = (A0 + A1) / 2`, `H_HP = (A0 − A1) / 2`
+- both outputs are exactly −3 dB at `f_c`, `|H_LP|² + |H_HP|² = 1` at every
+  frequency, and `H_LP + H_HP = A0` is allpass, so the bands sum back flat.
 
-Plot the LP and HP outputs, the allpass branch, and the power sum.
+Plot the LP and HP outputs, the allpass branches, and the power sum. The same
+design is available from Python:
 
-![Crossover at 2 kHz](https://raw.githubusercontent.com/asanza/pyhiir/main/doc/ui_crossover.png)
+```python
+from pyhiir.design import crossover
+from pyhiir.allpass import CrossoverPair
+
+b0, b1 = crossover(fs=48000, f_c=2000, n=3)   # allpass sections of A0, A1
+pair = CrossoverPair(b0, b1, f_c=2000)
+low, high = pair.apply(x)                      # split a signal x into two bands
+```
+
+![Butterworth crossover at 2 kHz, N=3](https://raw.githubusercontent.com/asanza/pyhiir/main/doc/ui_crossover.png)
 
 ### AP Explorer
 

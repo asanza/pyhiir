@@ -135,12 +135,15 @@ class SingleFilterPanel(QWidget):
 
         self.sp_order = QSpinBox()
         self.sp_order.setRange(1, 32); self.sp_order.setValue(4)
-        form.addRow("Order:", self.sp_order)
+        self.lbl_order = QLabel("Order:")
+        form.addRow(self.lbl_order, self.sp_order)
 
         self.sp_atten = QDoubleSpinBox()
         self.sp_atten.setRange(10, 200); self.sp_atten.setValue(60)
-        self.sp_atten.setSuffix(" dB"); self.sp_atten.setVisible(False)
-        form.addRow("Attenuation:", self.sp_atten)
+        self.sp_atten.setSuffix(" dB")
+        self.lbl_atten = QLabel("Attenuation:")
+        form.addRow(self.lbl_atten, self.sp_atten)
+        self.sp_atten.setVisible(False); self.lbl_atten.setVisible(False)
 
         lay.addWidget(grp)
 
@@ -158,7 +161,9 @@ class SingleFilterPanel(QWidget):
 
     def _mode_changed(self, idx):
         self.sp_order.setVisible(idx == 0)
+        self.lbl_order.setVisible(idx == 0)
         self.sp_atten.setVisible(idx == 1)
+        self.lbl_atten.setVisible(idx == 1)
 
     def _type_changed(self, idx):
         is_hilbert = (idx == 2)
@@ -505,11 +510,13 @@ class CrossoverPanel(QWidget):
         form.addRow("f_c  (crossover):", self.sp_fc)
 
         self.sp_n = QSpinBox()
-        self.sp_n.setRange(1, 32); self.sp_n.setValue(1)
-        form.addRow("Sections N:", self.sp_n)
+        self.sp_n.setRange(1, 15); self.sp_n.setSingleStep(2); self.sp_n.setValue(3)
+        self.sp_n.setToolTip("Butterworth order (odd): slopes of 6·N dB/octave")
+        form.addRow("Order N (odd):", self.sp_n)
 
         note = QLabel(
-            "H_LP = (1 + A) / 2    H_HP = (1 − A) / 2\n"
+            "Butterworth, odd order N  (6·N dB/oct)\n"
+            "H_LP = (A0 + A1) / 2    H_HP = (A0 − A1) / 2\n"
             "|H_LP|² + |H_HP|² = 1  (exact, everywhere)\n"
             "Both at −3 dB exactly at f_c."
         )
@@ -522,7 +529,7 @@ class CrossoverPanel(QWidget):
         dl = QVBoxLayout(grp2)
         self.chk_lp = QCheckBox("Show LP"); self.chk_lp.setChecked(True)
         self.chk_hp = QCheckBox("Show HP"); self.chk_hp.setChecked(True)
-        self.chk_ap = QCheckBox("Show A(z) allpass branch")
+        self.chk_ap = QCheckBox("Show allpass branches A0 / A1")
         self.chk_ps = QCheckBox("Show power sum  |H_LP|² + |H_HP|²")
         for w in (self.chk_lp, self.chk_hp, self.chk_ap, self.chk_ps):
             dl.addWidget(w)
@@ -537,9 +544,12 @@ class CrossoverPanel(QWidget):
         fs  = self.sp_fs.value()
         f_c = self.sp_fc.value()
         n   = self.sp_n.value()
+        if n % 2 == 0:              # typed an even value: use the next odd order
+            n += 1
+            self.sp_n.setValue(n)
         try:
-            coefs = _crossover_design(fs, f_c, n=n)
-            pair  = CrossoverPair(coefs, f_c=f_c)
+            b0, b1 = _crossover_design(fs, f_c, n=n)
+            pair   = CrossoverPair(b0, b1, f_c=f_c)
             self.designed.emit(pair, fs)
         except Exception as e:
             from PySide6.QtWidgets import QMessageBox
@@ -676,7 +686,7 @@ class AllpassExplorerPanel(QWidget):
 
         btn = QPushButton("⚡  Plot")
         btn.clicked.connect(self._plot)
-        lay.addWidget(btn)
+        sl.addWidget(btn)   # outside the scroll area, always visible
         lay.addStretch()
 
         self._mode_changed(2)
@@ -838,9 +848,9 @@ class PlotPanel(QWidget):
         ax_g = self.cv_gd.axs[0]
 
         lp_tf, hp_tf = pair.get_transfer_functions()
-        ap_tf = pair.get_allpass_tf()
+        a0_tf, a1_tf = pair.get_branch_tfs()
         fc_str = f"  fc={pair.f_c:.1f} Hz" if pair.f_c else ""
-        title  = f"Crossover{fc_str}  N={len(pair.coefs)}  fs={fs:.0f} Hz"
+        title  = f"Butterworth crossover{fc_str}  N={pair.order}  fs={fs:.0f} Hz"
 
         specs = []
         if show_lp:
@@ -848,7 +858,9 @@ class PlotPanel(QWidget):
         if show_hp:
             specs.append((hp_tf, "HP", C_BRANCH_Y, 2.0, "-"))
         if show_allpass:
-            specs.append((ap_tf, "A(z)", ORANGE, 1.2, "--"))
+            specs.append((a0_tf, "A0(z)", ORANGE, 1.2, "--"))
+            if pair.branch1:
+                specs.append((a1_tf, "A1(z)", PURPLE, 1.2, "--"))
 
         for tf, lbl, col, lw, ls in specs:
             freqs, h = self._freqz(tf.b, tf.a, fs)
@@ -954,7 +966,7 @@ class PlotPanel(QWidget):
         cascade_gd = np.zeros(n_pts)   # accumulated group delay [input samples]
 
         title = (f"DecimatorChain  {chain.fs:.0f}→{chain.output_fs:.0f} Hz  "
-                 f"\xd7{2**len(chain.stages)} decimation")
+                 f"\xd7{chain.fs / chain.output_fs:g} decimation")
 
         for i, stage in enumerate(chain.stages):
             col   = colors[i % len(colors)]
@@ -1125,26 +1137,40 @@ class CoefPanel(QWidget):
 
         self.txt.setPlainText("\n".join(lines))
 
+    @staticmethod
+    def _ap_section_str(sec):
+        """ASCII form of one allpass section given its denominator tail."""
+        def term(c, z):                       # " + 0.5·z⁻¹" / " − 0.5·z⁻¹"
+            return f" {'−' if c < 0 else '+'} {abs(c):.8f}{z}"
+        if len(sec) == 1:
+            (c1,) = sec
+            return f"({c1:.8f} + z⁻¹) / (1{term(c1, '·z⁻¹')})"
+        c1, c2 = sec
+        return (f"({c2:.8f}{term(c1, '·z⁻¹')} + z⁻²) / "
+                f"(1{term(c1, '·z⁻¹')}{term(c2, '·z⁻²')})")
+
     def show_crossover(self, pair, fs):
         lp_tf, hp_tf = pair.get_transfer_functions()
         lines = [
-            f"CrossoverPair   N={len(pair.coefs)}   fs={fs:.1f} Hz",
+            f"Butterworth crossover   N={pair.order}   fs={fs:.1f} Hz",
             (f"f_c = {pair.f_c:.4f} Hz" if pair.f_c else ""),
             "",
-            "H_LP(z) = [1 + A(z)] / 2",
-            "H_HP(z) = [1 − A(z)] / 2",
+            "H_LP(z) = [A0(z) + A1(z)] / 2",
+            "H_HP(z) = [A0(z) − A1(z)] / 2",
             "|H_LP|² + |H_HP|² = 1  (exact, everywhere)",
             "",
-            "Allpass branch  A(z) = ∏ Hᵢ(z):",
         ]
-        for k, b in enumerate(pair.coefs):
-            bs = f"{b:.8f}"
-            lines.append(
-                f"  H{k}: ({bs} + z⁻¹) / (1 + {bs}·z⁻¹)"
-            )
+        for name, branch in (("A0", pair.branch0), ("A1", pair.branch1)):
+            lines.append(f"Branch {name}(z) = ∏ Hᵢ(z):")
+            if not branch:
+                lines.append("  (empty — A1 = 1)")
+            for k, sec in enumerate(branch):
+                lines.append(f"  H{k}: {self._ap_section_str(sec)}")
+            lines.append("")
         lines += [
-            "",
-            f"coefs = {self._arr(pair.coefs)}",
+            "# Sections as denominator coefficients after the leading 1",
+            f"branch0 = {[list(sec) for sec in pair.branch0]}",
+            f"branch1 = {[list(sec) for sec in pair.branch1]}",
             "",
             "# LP",
             f"b_LP = {self._arr(lp_tf.b)}",
@@ -1350,8 +1376,8 @@ class MainWindow(QMainWindow):
         )
         self.coef_panel.show_crossover(pair, fs)
         self.status.showMessage(
-            f"Crossover  fc={pair.f_c:.1f} Hz  N={len(pair.coefs)}  "
-            f"coefs={np.round(pair.coefs, 6).tolist()}"
+            f"Butterworth crossover  fc={pair.f_c:.1f} Hz  N={pair.order}  "
+            f"A0: {len(pair.branch0)} section(s)  A1: {len(pair.branch1)} section(s)"
         )
 
     def _on_explorer(self, branches, fs):
